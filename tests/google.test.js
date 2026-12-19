@@ -8,10 +8,10 @@ const idToken = (p) => "h." + Buffer.from(JSON.stringify(p)).toString("base64url
 const jsonRes = (status, body) => ({ status, ok: status >= 200 && status < 300, json: async () => body });
 
 /** Connexion complète : le « navigateur » rappelle le serveur local ; Google accorde `granted`. */
-function makeAuth(granted) {
+function makeAuth(granted, email = "a@remithollet.fr") {
   const seen = {};
   const auth = new GoogleAuth({
-    clientId: "cid", clientSecret: "sec", scopes: SCOPES, allowedDomain: "remithollet.fr", vault: fakeVault(),
+    clientId: "cid", clientSecret: "sec", allowedDomain: "remithollet.fr", vault: fakeVault(),
     openExternal: async (url) => {
       seen.url = new URL(url);
       const cb = new URL(seen.url.searchParams.get("redirect_uri"));
@@ -20,7 +20,7 @@ function makeAuth(granted) {
     },
     fetchImpl: async () => jsonRes(200, {
       access_token: "at", refresh_token: "rt", expires_in: 3600, scope: granted.join(" "),
-      id_token: idToken({ email: "a@remithollet.fr", email_verified: true, name: "A" })
+      id_token: idToken({ email, email_verified: true, name: "A" })
     })
   });
   return { auth, seen };
@@ -47,12 +47,13 @@ test("jeton accordé sans calendar.events → AuthError scope", async () => {
 test("jeton accordé sans gmail.modify → AuthError scope", async () => {
   const { auth } = makeAuth(SCOPES.filter((s) => !s.includes("gmail")));
   await assert.rejects(auth.signIn(), (e) => e.code === "scope");
+  assert.strictEqual(auth.signedIn(), false);
 });
 
 function authWith(responses) {
   const calls = [];
   const auth = new GoogleAuth({
-    clientId: "c", clientSecret: "s", scopes: SCOPES, allowedDomain: "remithollet.fr",
+    clientId: "c", clientSecret: "s", allowedDomain: "remithollet.fr",
     vault: fakeVault({ google_refresh: "rt", google_profile: "{\"email\":\"a@remithollet.fr\"}" }),
     openExternal: async () => {},
     fetchImpl: async (url, opts) => {
@@ -89,4 +90,29 @@ test("request : 403 droit manquant → needs_reauth et session oubliée", async 
 test("request : autre erreur → AuthError google avec le message de l'API", async () => {
   const { auth } = authWith([jsonRes(404, { error: { message: "introuvable" } })]);
   await assert.rejects(auth.request("https://x/y"), (e) => e.code === "google" && /introuvable/.test(e.message));
+});
+
+test("request : 403 d'un autre type (un agenda sans accès) ne fait pas oublier la session", async () => {
+  const { auth } = authWith([jsonRes(403, { error: { message: "The caller does not have sufficient permissions", errors: [{ reason: "forbidden" }] } })]);
+  await assert.rejects(auth.request("https://x/y"), (e) => e.code === "google" && e.status === 403);
+  assert.strictEqual(auth.signedIn(), true);
+});
+
+test("request : 403 insufficientPermissions / ACCESS_TOKEN_SCOPE_INSUFFICIENT → session oubliée", async () => {
+  for (const body of [{ error: { errors: [{ reason: "insufficientPermissions" }] } }, { error: { status: "PERMISSION_DENIED", details: [{ reason: "ACCESS_TOKEN_SCOPE_INSUFFICIENT" }] } }]) {
+    const { auth } = authWith([jsonRes(403, body)]);
+    await assert.rejects(auth.request("https://x/y"), (e) => e.code === "needs_reauth");
+    assert.strictEqual(auth.signedIn(), false);
+  }
+});
+
+test("request : 429 → erreur avec status 429", async () => {
+  const { auth } = authWith([jsonRes(429, { error: { message: "quota" } })]);
+  await assert.rejects(auth.request("https://x/y"), (e) => e.status === 429);
+});
+
+test("signIn : compte hors @remithollet.fr refusé (domain)", async () => {
+  const { auth } = makeAuth(SCOPES, "x@gmail.com");
+  await assert.rejects(auth.signIn(), (e) => e.code === "domain");
+  assert.strictEqual(auth.signedIn(), false);
 });

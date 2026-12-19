@@ -21,13 +21,21 @@ const b64url = (buf) => Buffer.from(buf).toString("base64").replace(/\+/g, "-").
 const pkcePair = () => { const verifier = b64url(crypto.randomBytes(32)); return { verifier, challenge: b64url(crypto.createHash("sha256").update(verifier).digest()) }; };
 const decodeIdToken = (t) => JSON.parse(Buffer.from(String(t).split(".")[1].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"));
 
-class AuthError extends Error { constructor(code, message) { super(message); this.name = "AuthError"; this.code = code; } }
+class AuthError extends Error { constructor(code, message, status) { super(message); this.name = "AuthError"; this.code = code; if (status !== undefined) this.status = status; } }
+
+/** Vrai seulement pour une erreur « droit (scope) manquant » ; un autre 403 (ex. un agenda sans accès) ne doit pas faire oublier la session. */
+function isScopeError(j) {
+  const e = (j && j.error) || {};
+  if (Array.isArray(e.errors) && e.errors.some((x) => x && x.reason === "insufficientPermissions")) return true;
+  if (e.status === "PERMISSION_DENIED" && Array.isArray(e.details) && e.details.some((d) => d && d.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT")) return true;
+  return /insufficient authentication scopes/i.test(String(e.message || ""));
+}
 
 const PAGE = (title, msg) => `<!doctype html><meta charset="utf-8"><title>${title}</title><body style="font-family:Segoe UI,system-ui,sans-serif;background:#FAF9F6;color:#232323;display:grid;place-items:center;height:100vh;margin:0"><div style="border-top:4px solid #A31621;background:#fff;padding:28px 36px;border-radius:6px;max-width:420px;box-shadow:0 2px 12px rgba(0,0,0,.08)"><h2 style="margin:0 0 8px">${title}</h2><p style="margin:0;color:#5b5b5b">${msg}</p></div></body>`;
 
 class GoogleAuth {
-  constructor({ clientId, clientSecret, scopes, allowedDomain, openExternal, vault, fetchImpl, timeoutMs }) {
-    this.clientId = clientId; this.clientSecret = clientSecret; this.scopes = scopes || SCOPES; this.domain = allowedDomain;
+  constructor({ clientId, clientSecret, allowedDomain, openExternal, vault, fetchImpl, timeoutMs }) {
+    this.clientId = clientId; this.clientSecret = clientSecret;  this.domain = allowedDomain;
     this.openExternal = openExternal; this.vault = vault; this.fetch = fetchImpl || ((...a) => fetch(...a));
     this.timeoutMs = timeoutMs || 5 * 60 * 1000; this.access = null;
   }
@@ -133,11 +141,11 @@ class GoogleAuth {
     if (res.status === 204) return null;
     if (!res.ok) {
       const j = await res.json().catch(() => ({}));
-      if (res.status === 403 && /scope|insufficient|permission/i.test(JSON.stringify(j))) {   // session sans le droit voulu : on l'oublie pour obtenir une autorisation complète
+      if (res.status === 403 && isScopeError(j)) {   // session sans le droit voulu : on l'oublie pour obtenir une autorisation complète
         this.forget && this.forget();
-        throw new AuthError("needs_reauth", "La session Google n’a pas tous les droits nécessaires. Reconnectez-vous et cochez TOUS les droits demandés (e-mails et agenda).");
+        throw new AuthError("needs_reauth", "La session Google n’a pas tous les droits nécessaires. Reconnectez-vous et cochez TOUS les droits demandés (e-mails et agenda).", 403);
       }
-      throw new AuthError("google", (j.error && j.error.message) || "Google a répondu " + res.status);
+      throw new AuthError("google", (j.error && j.error.message) || "Google a répondu " + res.status, res.status);
     }
     return res.json().catch(() => null);
   }
