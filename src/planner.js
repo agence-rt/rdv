@@ -11,11 +11,16 @@
 
    Contrat de `refine` (seconde passe, temps Google) :
      refine(pairs: Array<[Place, Place]>) => Promise<{ travel: TravelFn, source: "google" | "estime" }>
-   Le planificateur lui passe toutes les paires (p, x), (x, n), (p, n) des 5 candidats retenus au plus ;
-   l'appelant calcule ces temps (travel.matrix) et renvoie une TravelFn qui les sert. Les candidats sont alors
-   réévalués (heures, retour, chevauchements), reclassés, et marqués avec `source`.
-   Si refine échoue, on garde les temps estimés (source « estime »), sans erreur. Sans refine : « estime ». */
-const { deadline, searchEnd, halfDays, isWorkday, parisDate, parisParts, addDays } = require("./rules");
+   Les candidats classés sont affinés par lots de 5 (1 par demi-journée) : pour chaque lot, le planificateur passe
+   toutes les paires (p, x), (x, n), (p, n) (AG : agence↔x et dernier arrêt→x) ; l'appelant calcule ces temps
+   (travel.matrix) et renvoie une TravelFn qui les sert. Les candidats sont réévalués (heures, retour, chevauchements,
+   délai), puis on passe au lot suivant tant qu'il manque des créneaux (3 lots, jusqu'à 10 si aucun ne tient).
+   `source` est porté par chaque créneau : « estime » si refine échoue ou si un de ses trajets a dû être estimé.
+   Sans refine : « estime ».
+   Modèle des arrêts sans lieu (block, AG sans lieu) : Rémi reste au point précédent de la tournée et en repart
+   ensuite ; trajets aller et retour du rdv ne doivent pas les chevaucher. Un block couleur « sur site » (adresse
+   illisible) compte quand même dans la limite de 3 rdv par demi-journée. */
+const { deadline, searchEnd, halfDays, isWorkday, kindFromColor, parisDate, parisParts, addDays } = require("./rules");
 const config = require("./config");
 const { MARGE_MIN } = require("./travel");
 
@@ -74,47 +79,70 @@ function tourFor(dayStops, h, agence) {
   return [{ place: agence, start: h.start.getTime(), end: h.start.getTime() }, ...pts, { place: agence, start: retour, end: retour }];
 }
 
-/** Évalue l'insertion de x entre tour[i] et tour[i+1]. Renvoie { start, end, detourMin } ou null si impossible. */
+/** Évalue l'insertion de x entre tour[i] et tour[i+1]. Renvoie { start, end, detourMin } ou null si impossible.
+    Modèle des arrêts sans lieu (block, AG sans lieu) : Rémi est au point précédent de la tournée pendant ce temps
+    et en repart ensuite. Le rdv, trajet aller et trajet retour compris, ne doit donc pas les chevaucher ;
+    s'il les chevauche, le départ est repoussé après l'arrêt (début = fin de l'arrêt + trajet aller, au quart d'heure). */
 async function evaluate(ctx, travel) {
   const { h, tour, i, x, dureeMin, earliest, dayStops } = ctx;
   const p = tour[i], n = tour[i + 1];
   const [tpx, txn, tpn] = await Promise.all([travel(p.place, x), travel(x, n.place), travel(p.place, n.place)]);
-  let start = ceilQuarter(Math.max(p.end + legMin(tpx) * MIN, h.start.getTime(), earliest));
-  // un arrêt qui n'est pas un lieu (block, AG sans lieu) ne fait que repousser le début
+  const aller = legMin(tpx) * MIN, retour = legMin(txn) * MIN, duree = dureeMin * MIN;
+  const libres = dayStops.filter((s) => !isTourPoint(s) && s.kind !== "allday");
+  let start = ceilQuarter(Math.max(p.end + aller, h.start.getTime(), earliest));
   for (let guard = 0; guard < 50; guard++) {
-    const end = start + dureeMin * MIN;
-    const gene = dayStops.find((s) => !isTourPoint(s) && s.kind !== "allday" && overlaps(start, end, s));
+    const gene = libres.find((s) => overlaps(start - aller, start + duree + retour, s));
     if (!gene) break;
-    start = ceilQuarter(gene.end.getTime());
+    start = ceilQuarter(gene.end.getTime() + aller);
   }
-  const end = start + dureeMin * MIN;
+  const end = start + duree;
   if (end > h.end.getTime()) return null;
-  if (end + legMin(txn) * MIN > n.start) return null;
-  if (dayStops.some((s) => s.kind !== "allday" && overlaps(start, end, s))) return null;
+  if (end + retour > n.start) return null;
+  if (libres.some((s) => overlaps(start - aller, end + retour, s))) return null;
+  if (dayStops.some((s) => isTourPoint(s) && overlaps(start, end, s))) return null;
   return { start, end, detourMin: Math.round(tpx + txn - tpn) };
 }
 
-/** Évalue une AG : un seul candidat à l'ouverture de la soirée, si aucun arrêt ne commence ni ne déborde après. */
+/** Dernier arrêt-lieu du jour terminé au plus tard à `t` (point de départ vers l'AG), ou null. */
+function lastTourStopBefore(dayStops, t) {
+  let best = null;
+  for (const s of dayStops) if (isTourPoint(s) && s.end.getTime() <= t && (!best || s.end > best.end)) best = s;
+  return best;
+}
+
+/** Évalue une AG : un seul candidat en soirée, à 18:00 ou au premier quart d'heure qui laisse le trajet depuis
+    le dernier arrêt de l'après-midi ; refusée si un arrêt commence après 18:00 ou chevauche l'AG. */
 async function evaluateAg(ctx, travel) {
   const { h, x, dureeMin, earliest, dayStops } = ctx;
-  const start = h.start.getTime(), end = start + dureeMin * MIN;
+  const h0 = h.start.getTime();
+  let start = h0;
+  const prev = lastTourStopBefore(dayStops, h0);
+  if (prev) start = ceilQuarter(Math.max(start, prev.end.getTime() + legMin(await travel(prev.place, x)) * MIN));
+  const end = start + dureeMin * MIN;
   if (start < earliest || end > h.end.getTime()) return null;
-  if (dayStops.some((s) => s.kind !== "allday" && (s.start.getTime() >= start || overlaps(start, end, s)))) return null;
+  if (dayStops.some((s) => s.kind !== "allday" && (s.start.getTime() >= h0 || overlaps(start, end, s)))) return null;
   const [aller, retour] = await Promise.all([travel(ctx.agence, x), travel(x, ctx.agence)]);
   return { start, end, detourMin: Math.round(aller + retour) };
 }
 
 /** Paires de lieux nécessaires pour réévaluer un candidat. */
 function pairsOf(ctx) {
-  if (ctx.ag) return [[ctx.agence, ctx.x], [ctx.x, ctx.agence]];
+  if (ctx.ag) {
+    const prev = lastTourStopBefore(ctx.dayStops, ctx.h.start.getTime());
+    return [[ctx.agence, ctx.x], [ctx.x, ctx.agence], ...(prev ? [[prev.place, ctx.x]] : [])];
+  }
   const p = ctx.tour[ctx.i].place, n = ctx.tour[ctx.i + 1].place;
   return [[p, ctx.x], [ctx.x, n], [p, n]];
 }
 
+/** Arrêt qui compte comme rdv dans la demi-journée : site, visio, ou événement minuté couleur « sur site »
+    devenu « block » faute d'adresse lisible (il reste un rdv ; pour la tournée, il ne fait que bloquer du temps). */
+const isRdv = (s) => s.kind === "site" || s.kind === "visio" || (s.kind === "block" && kindFromColor(s.colorId || "") === "site");
+
 /** Candidats d'une demi-journée (un par position d'insertion valide). */
 async function candidatesInHalf({ h, dayStops, x, agence, format, dureeMin, earliest, maxPerHalf, travel }) {
   const hs = h.start.getTime(), he = h.end.getTime();
-  const rdvs = dayStops.filter((s) => (s.kind === "site" || s.kind === "visio") && overlaps(hs, he, s));
+  const rdvs = dayStops.filter((s) => isRdv(s) && overlaps(hs, he, s));
   if (rdvs.length >= maxPerHalf) return [];
   const base = { h, dayStops, x, agence, dureeMin, earliest, nb: rdvs.length + 1 };
   if (format === "ag") {
@@ -171,29 +199,58 @@ function onePerHalf(sorted, max) {
   return out;
 }
 
-/** Seconde passe : temps Google sur la liste courte, nouvelles vérifications, nouveau classement. */
-async function refineShortlist(shortlist, refine) {
-  if (!refine || !shortlist.length) return { cands: shortlist, source: "estime" };
+/** Seconde passe sur un lot : temps Google, nouvelles vérifications. Chaque candidat porte sa `source` :
+    « estime » si refine a échoué, ou si un de ses trajets n'a pu être servi (repli sur l'estimation). */
+async function refineBatch(batch, refine, estimate) {
+  const asIs = () => batch.map((c) => ({ ...c, source: "estime" }));
+  if (!refine || !batch.length) return asIs();
   let res;
-  try { res = await refine(shortlist.flatMap((c) => pairsOf(c.ctx))); }
-  catch { return { cands: shortlist, source: "estime" }; }
-  if (!res || typeof res.travel !== "function") return { cands: shortlist, source: "estime" };
+  try { res = await refine(batch.flatMap((c) => pairsOf(c.ctx))); }
+  catch { return asIs(); }
+  if (!res || typeof res.travel !== "function") return asIs();
   const t = memo(res.travel);
+  const src = res.source === "google" ? "google" : "estime";
   const out = [];
-  for (const c of shortlist) {
-    try {
-      const r = await (c.ctx.ag ? evaluateAg(c.ctx, t) : evaluate(c.ctx, t));
-      if (r) out.push({ ctx: c.ctx, ...r });
-    } catch { out.push(c); }   // un trajet introuvable : on garde l'estimation de ce candidat
+  for (const c of batch) {
+    let repli = false;
+    const tc = async (a, b) => { try { return await t(a, b); } catch { repli = true; return estimate(a, b); } };
+    const r = await (c.ctx.ag ? evaluateAg(c.ctx, tc) : evaluate(c.ctx, tc));
+    if (r) out.push({ ctx: c.ctx, ...r, source: repli ? "estime" : src });
   }
-  return { cands: rank(out), source: res.source === "google" ? "google" : "estime" };
+  return out;
 }
 
-function toSlot(c, source, dl) {
+const halfOf = (c) => dayKey(c.ctx.h.start) + "/" + c.ctx.h.half;
+
+/** Choix final : lots de 5 candidats (1 par demi-journée) affinés tour à tour jusqu'à obtenir `count` demi-journées
+    valides (3 lots au plus ; jusqu'à 10 tant qu'aucun ne tient). La fenêtre (délai ou hors délai) est revérifiée après
+    affinage, car les temps Google peuvent repousser un créneau. */
+async function pick(cands, { refine, estimate, count, inWindow }) {
+  const ranked = rank(cands);
+  if (!refine) return onePerHalf(ranked, count).map((c) => ({ ...c, source: "estime" }));
+  const tried = new Set(), accepted = [], halves = new Set();
+  for (let lot = 0; lot < 10 && (accepted.length < count && (lot < 3 || !accepted.length)); lot++) {
+    const batch = [], inBatch = new Set();
+    for (const c of ranked) {
+      if (batch.length >= SHORTLIST) break;
+      const k = halfOf(c);
+      if (tried.has(c) || halves.has(k) || inBatch.has(k)) continue;
+      batch.push(c); inBatch.add(k); tried.add(c);
+    }
+    if (!batch.length) break;
+    for (const r of await refineBatch(batch, refine, estimate)) {
+      if (!inWindow(r) || halves.has(halfOf(r))) continue;
+      accepted.push(r); halves.add(halfOf(r));
+    }
+  }
+  return onePerHalf(rank(accepted), count);
+}
+
+function toSlot(c, dl) {
   const slot = {
     start: new Date(c.start), end: new Date(c.end), dayKey: dayKey(c.ctx.h.start), half: c.ctx.h.half,
     insertAt: c.ctx.i + 1, detourMin: c.detourMin, nbDansDemiJournee: c.ctx.nb,
-    horsDelai: !!(dl && c.end > dl.getTime()), source
+    horsDelai: !!(dl && c.end > dl.getTime()), source: c.source
   };
   if (c.ctx.h.dernierRecours) slot.dernierRecours = true;
   return slot;
@@ -234,21 +291,21 @@ async function proposeSlots({ request, place, stopsByDay = new Map(), travel, no
     earliest: ceilQuarter(now.getTime() + 2 * 60 * MIN), maxPerHalf: rules.maxPerHalfDay || 3, dureeMin
   };
 
-  const pick = async (cands) => {
-    const { cands: refined, source } = await refineShortlist(onePerHalf(rank(cands), SHORTLIST), refine);
-    return onePerHalf(refined, count).map((c) => toSlot(c, source, dl));
-  };
+  const choose = async (cands, inWindow) =>
+    (await pick(cands, { refine, estimate: common.travel, count, inWindow })).map((c) => toSlot(c, dl));
 
-  const inside = await search({ ...common, last: end, limit: dl ? dl.getTime() : null, after: null });
+  // dans le délai ; au-delà seulement si aucun candidat n'y tient (après affinage éventuel)
+  const limit = dl ? dl.getTime() : null;
+  const inside = await search({ ...common, last: end, limit, after: null });
   if (inside.length) {
-    const slots = await pick(inside);
+    const slots = await choose(inside, (c) => limit == null || c.end <= limit);
     if (slots.length) return { slots, horsDelai: false, message: null };
   }
   if (!dl) return { slots: [], horsDelai: false, message: `Aucun créneau compatible dans les ${rules.nonUrgentSearchDays} jours — à arbitrer avec Rémi` };
 
   const message = `Aucun créneau compatible sous ${delayWording(request.urgence, rules)} — à arbitrer avec Rémi`;
-  const beyond = await search({ ...common, last: addDays(end, EXTENSION_JOURS), limit: null, after: dl.getTime() });
-  const slots = beyond.length ? await pick(beyond) : [];
+  const beyond = await search({ ...common, last: addDays(end, EXTENSION_JOURS), limit: null, after: limit });
+  const slots = beyond.length ? await choose(beyond, (c) => c.end > limit) : [];
   return { slots, horsDelai: slots.length > 0, message };
 }
 

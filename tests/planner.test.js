@@ -142,8 +142,8 @@ test("arrêt block 10:00–11:00 : aucun créneau ne le chevauche, tournée inch
   const blk = stop("block", at(22, 10), at(22, 11), null);
   const r = await run({ now: at(22, 7, 30), stopsByDay: byDay([blk]) });
   const s = r.slots[0];
-  assert.equal(iso(s.start), iso(at(22, 11)));   // 09:30–10:30 chevaucherait : décalé après le blocage
-  assert.equal(s.detourMin, 30); assert.equal(s.insertAt, 1); assert.equal(s.nbDansDemiJournee, 1);
+  assert.equal(iso(s.start), iso(at(22, 11, 30)));   // départ après le blocage (11:00 + 15 + 5), arrondi
+  assert.equal(s.detourMin, 30); assert.equal(s.insertAt, 1); assert.equal(s.nbDansDemiJournee, 2);   // block couleur site = rdv
   for (const x of r.slots) assert.ok(x.end <= blk.start || x.start >= blk.end);
 });
 
@@ -185,4 +185,64 @@ test("au plus 3 créneaux, jamais deux dans la même demi-journée ; count respe
 test("au plus tôt dans 2 h, arrondi au quart d'heure suivant", async () => {
   const r = await run({ now: at(22, 9, 7), place: agence, request: { format: "visio" } });
   assert.equal(iso(r.slots[0].start), iso(at(22, 11, 15)));
+});
+
+/* ---- corrections de revue ---- */
+
+test("I1 : block 08:30–11:00 → départ vers x après la fin du blocage (11:30), jamais pendant", async () => {
+  const blk = stop("block", at(22, 8, 30), at(22, 11), null);
+  const r = await run({ now: at(21, 6), stopsByDay: byDay([blk]) });
+  assert.equal(iso(r.slots[0].start), iso(at(22, 11, 30)));
+  for (const s of r.slots.filter((x) => x.dayKey === "2026-12-22")) assert.ok(s.start.getTime() - 20 * 60000 >= blk.end.getTime());
+});
+
+test("I1 : block 10:00–12:30 → pas de 09:00–10:00 dont le retour traverserait le blocage", async () => {
+  const r = await run({ now: at(22, 6), stopsByDay: byDay([stop("block", at(22, 10), at(22, 12, 30), null)]) });
+  assert.ok(r.slots.length > 0);
+  assert.ok(!r.slots.some((s) => halfKey(s) === "2026-12-22/am"));
+});
+
+test("I2 : refine qui repousse un créneau après la limite → écarté, lundi matin valide en tête", async () => {
+  const lent = async (a, b) => (meme(a, b) ? 0 : 40);
+  const r = await run({ now: at(20, 10), request: { urgence: "critique" }, refine: async () => ({ travel: lent, source: "google" }) });
+  assert.equal(r.horsDelai, false); assert.equal(r.message, null);
+  assert.ok(r.slots.length > 0);
+  assert.ok(r.slots.every((s) => s.horsDelai === false));
+  assert.equal(r.slots[0].dayKey, "2026-12-21"); assert.equal(iso(r.slots[0].start), iso(at(21, 9, 15)));
+});
+
+test("I3 : les 5 premiers candidats invalidés par refine → lot suivant, créneaux dans le délai, pas de message", async () => {
+  const stops = [];
+  for (const d of [22, 23, 24, 25, 29]) stops.push(stop("site", at(d, 9), at(d, 10), A), stop("site", at(d, 11, 50), at(d, 12, 20), B));
+  let appels = 0;
+  const refine = async () => { appels++; return { travel: double, source: "google" }; };
+  const r = await run({ now: at(21, 6), stopsByDay: byDay(stops), refine });
+  assert.ok(appels >= 2);
+  assert.equal(r.message, null); assert.equal(r.horsDelai, false);
+  assert.equal(r.slots.length, 3);
+  assert.ok(r.slots.every((s) => s.half === "pm" && s.source === "google" && !s.horsDelai));
+});
+
+test("I4 : AG après un rdv 17:00–18:00 ailleurs → début repoussé à 18:30 (trajet + marge)", async () => {
+  const r = await run({ now: at(24, 8), request: { format: "ag", duree: 180 }, stopsByDay: byDay([stop("site", at(24, 17), at(24, 18), A)]) });
+  const s = r.slots[0];
+  assert.equal(s.dayKey, "2026-12-24");
+  assert.equal(iso(s.start), iso(at(24, 18, 30))); assert.equal(iso(s.end), iso(at(24, 21, 30)));
+});
+
+test("m5 : source par créneau — « estime » si un de ses trajets n'a pas pu être servi", async () => {
+  const stops = byDay([stop("site", at(22, 9), at(22, 10), A), stop("site", at(22, 11, 50), at(22, 12, 20), B)]);
+  const partiel = async (a, b) => { if (meme(a, B) || meme(b, B)) throw new Error("trajet absent"); return double(a, b); };
+  const r = await run({ now: at(21, 6), stopsByDay: stops, refine: async () => ({ travel: partiel, source: "google" }) });
+  const pm = r.slots.find((s) => halfKey(s) === "2026-12-22/pm");
+  assert.ok(pm); assert.equal(pm.source, "estime");
+  assert.ok(r.slots.some((s) => s.source === "google"));
+});
+
+test("m6 : un rdv sur site sans adresse lisible (block, couleur 9) compte dans les 3 de la demi-journée", async () => {
+  const blk = Object.assign(stop("block", at(22, 10, 30), at(22, 11), null), { colorId: "9" });
+  const stops = byDay([stop("site", at(22, 8, 30), at(22, 9), A), stop("site", at(22, 9, 30), at(22, 10), B), blk]);
+  const r = await run({ now: at(21, 6), stopsByDay: stops });
+  assert.ok(r.slots.length > 0);
+  assert.ok(!r.slots.some((s) => halfKey(s) === "2026-12-22/am"));
 });
