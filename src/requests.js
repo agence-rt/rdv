@@ -11,6 +11,13 @@ function parseJson(v, repli) {
   try { return JSON.parse(t); } catch (e) { return repli; }
 }
 const reviveSlot = (x) => ({ ...x, start: new Date(x.start), end: new Date(x.end) });
+/** Libellé Ragic → code interne (libellé ou code accepté, sans casse ni espaces) ; valeur inconnue conservée telle quelle. */
+function fromLabel(map, v) {
+  const t = norm(v);
+  for (const [code, label] of Object.entries(map)) if (t === norm(label) || t === code) return code;
+  return s(v).trim();
+}
+const toLabel = (map, code) => map[code] || s(code);
 const iso = (d) => (d instanceof Date ? d : new Date(d)).toISOString();
 
 class Requests {
@@ -55,26 +62,26 @@ class Requests {
   }
 
   fromRecord(r) {
-    const F = this.ids, g = (k) => s(r[F[k]]);
+    const F = this.ids, L = this.config.labels, g = (k) => s(r[F[k]]);
     const retenu = parseJson(g("retenu"), null);
     return {
-      id: String(r._ragicId), code: g("code"), adresse: g("adresse"), format: g("format"), urgence: g("urgence"),
+      id: String(r._ragicId), code: g("code"), adresse: g("adresse"), format: fromLabel(L.format, g("format")), urgence: fromLabel(L.urgence, g("urgence")),
       duree: Number(g("duree")) || this.config.rules.defaultDuration, dateDemande: new Date(g("dateDemande")),
-      origine: g("origine"), lienMail: g("lienMail"), threadId: g("threadId"), contacts: g("contacts"),
+      origine: fromLabel(L.origine, g("origine")), lienMail: g("lienMail"), threadId: g("threadId"), contacts: g("contacts"),
       gestionnaire: g("gestionnaire"), emailGest: g("emailGest"), telGest: g("telGest"), codePorte: g("codePorte"),
-      statut: g("statut"), creneaux: parseJson(g("creneaux"), []).map(reviveSlot), retenu: retenu ? reviveSlot(retenu) : null,
+      statut: fromLabel(L.statut, g("statut")), creneaux: parseJson(g("creneaux"), []).map(reviveSlot), retenu: retenu ? reviveSlot(retenu) : null,
       events: parseJson(g("events"), {}), draftId: g("draftId"), nbMessagesAuBrouillon: Number(g("messagesAuBrouillon")) || 0,
       saisiPar: g("saisiPar"), notes: g("notes")
     };
   }
 
   toFields(r) {
-    const F = this.ids;
+    const F = this.ids, L = this.config.labels;
     const slotJson = (x) => ({ ...x, start: iso(x.start), end: iso(x.end) });
     const v = {
-      code: r.code, adresse: r.adresse, format: r.format, urgence: r.urgence, duree: r.duree, dateDemande: iso(r.dateDemande),
-      origine: r.origine, lienMail: r.lienMail, threadId: r.threadId, contacts: r.contacts, gestionnaire: r.gestionnaire,
-      emailGest: r.emailGest, telGest: r.telGest, codePorte: r.codePorte, statut: r.statut,
+      code: r.code, adresse: r.adresse, format: toLabel(L.format, r.format), urgence: toLabel(L.urgence, r.urgence), duree: r.duree, dateDemande: iso(r.dateDemande),
+      origine: toLabel(L.origine, r.origine), lienMail: r.lienMail, threadId: r.threadId, contacts: r.contacts, gestionnaire: r.gestionnaire,
+      emailGest: r.emailGest, telGest: r.telGest, codePorte: r.codePorte, statut: toLabel(L.statut, r.statut),
       creneaux: JSON.stringify((r.creneaux || []).map(slotJson)), retenu: r.retenu ? JSON.stringify(slotJson(r.retenu)) : "",
       events: JSON.stringify(r.events || {}), draftId: r.draftId, messagesAuBrouillon: r.nbMessagesAuBrouillon || 0, saisiPar: r.saisiPar, notes: r.notes
     };

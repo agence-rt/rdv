@@ -83,3 +83,22 @@ test("checkSchema : libellé manquant signalé, feuille complète → []", async
     assert.deepEqual(await b.reqs.checkSchema(), []);
   } finally { await a.fake.close(); await b.fake.close(); }
 });
+
+test("libellés lisibles : save écrit « En cours de validation », list relit en_validation (et accepte codes/libellés approximatifs)", async () => {
+  const { fake, reqs } = await setup();
+  try {
+    const saved = await reqs.save({ ...base(), statut: "en_validation", format: "visio", urgence: "non_urgent", origine: "tel" });
+    const rec = [...fake.sheets[config.ragic.rdv.path].recs.values()][0];
+    const id = (l) => fake.fieldId(config.ragic.rdv.path, l);
+    assert.equal(rec[id("Statut")], "En cours de validation");
+    assert.equal(rec[id("Format")], "Visio");
+    assert.equal(rec[id("Urgence")], "Non urgent");
+    assert.equal(rec[id("Origine")], "Téléphone");
+    const [back] = await reqs.list();
+    assert.equal(back.statut, "en_validation"); assert.equal(back.format, "visio"); assert.equal(back.urgence, "non_urgent"); assert.equal(back.origine, "tel");
+    rec[id("Statut")] = "  confirmé "; rec[id("Urgence")] = "critique"; rec[id("Format")] = " SUR SITE";
+    const [b2] = await reqs.list();
+    assert.equal(b2.statut, "confirme"); assert.equal(b2.urgence, "critique"); assert.equal(b2.format, "site");
+    assert.equal(saved.id, b2.id);
+  } finally { await fake.close(); }
+});

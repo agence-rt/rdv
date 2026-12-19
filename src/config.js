@@ -24,6 +24,13 @@ module.exports = {
     bike: { kmh: 15, coefficient: 1.3, marginMin: 5 },
     travelCacheDays: 90
   },
+  /* valeurs lisibles stockées dans Ragic ↔ codes internes */
+  labels: {
+    format: { site: "Sur site", visio: "Visio", ag: "AG" },
+    urgence: { critique: "Critique", urgent: "Urgent", normal: "Normal", non_urgent: "Non urgent" },
+    statut: { a_planifier: "À planifier", proposes: "Créneaux proposés", en_validation: "En cours de validation", confirme: "Confirmé", annule: "Annulé" },
+    origine: { mail: "Mail", tel: "Téléphone" }
+  },
   /* couleurs Google Agenda (colorId) */
   colors: { siteConfirme: "4", visioConfirmee: "3", visioAConfirmer: "1", siteAConfirmer: "9" },
   ragic: {
