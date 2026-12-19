@@ -1,7 +1,7 @@
 {
   "name": "agoa-rdv",
   "productName": "AGOA RDV",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "AGOA RDV — propositions de créneaux et tournée à vélo, Rémi Thollet Architecte",
   "author": "Rémi Thollet Architecte",
   "license": "UNLICENSED",
@@ -28,13 +28,14 @@
     "directories": { "output": "dist", "buildResources": "build" },
     "files": ["main.js", "preload.js", "src/**/*", "renderer/**/*", "build/icon.png", "package.json"],
     "extraResources": [{ "from": "resources/", "to": ".", "filter": ["google-client.json"] }],
+    "artifactName": "AGOA-RDV-Setup-${version}.${ext}",
     "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "icon": "build/icon.ico" },
     "nsis": {
       "oneClick": false, "perMachine": false, "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true, "createStartMenuShortcut": true, "shortcutName": "AGOA RDV",
       "installerIcon": "build/icon.ico", "uninstallerIcon": "build/icon.ico"
     },
-    "publish": [{ "provider": "github", "owner": "agence-rt", "repo": "agoa-rdv" }]
+    "publish": [{ "provider": "github", "owner": "agence-rt", "repo": "rdv" }]
   },
   "dependencies": {
     "@fontsource/barlow-condensed": "^5.3.1",

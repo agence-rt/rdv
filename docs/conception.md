@@ -64,7 +64,7 @@ Planning (semaine/jour + carte) ; Demandes (par statut, urgence, délai restant,
 
 ## 7. Construction
 
-- Electron Windows, nom AGOA RDV, dépôt agence-rt/agoa-rdv, icône carré rouge « RDV ». Catalogue du launcher, onglet APP TEST. Version augmentée à chaque mise à jour, Release, DEPLOIEMENTS.md.
+- Electron Windows, nom AGOA RDV, dépôt agence-rt/rdv, icône carré rouge « RDV ». Catalogue du launcher, onglet APP TEST. Version augmentée à chaque mise à jour, Release, DEPLOIEMENTS.md.
 - Ragic : clé du launcher ; lecture Immeubles (/agoa/3) par « code » ; demandes dans une nouvelle feuille « RDV ».
 - Google : connexion propre (comme AGOA ML), droits gmail.modify et calendar.events, agenda agence@remithollet.fr.
 - Couleurs : 4 rose sur site confirmé ; 3 violet foncé visio confirmée ; 1 violet clair visio à confirmer ; 9 bleu sur site à confirmer. Vide, 7 ou 9 lus comme sur site à confirmer.
