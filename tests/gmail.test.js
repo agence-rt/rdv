@@ -119,3 +119,14 @@ test("recentThreads : q personnalisée, aucun résultat", async () => {
   assert.deepEqual(await new Gmail({ auth }).recentThreads({ q: "from:x" }), []);
   assert.match(auth.calls[0].url, /q=from%3Ax/);
 });
+
+test("deleteDraft : DELETE /drafts/<id> ; 404 toléré, autre erreur remontée", async () => {
+  const auth = createFakeGoogle([{ method: "DELETE", url: BASE + "/drafts/dr1", reply: null }]);
+  await new Gmail({ auth }).deleteDraft("dr1");
+  assert.equal(auth.calls[0].method, "DELETE");
+  assert.equal(auth.calls[0].url, BASE + "/drafts/dr1");
+  const a404 = createFakeGoogle([{ method: "DELETE", url: BASE + "/drafts/", reply: Object.assign(new Error("absent"), { status: 404 }) }]);
+  await new Gmail({ auth: a404 }).deleteDraft("x");
+  const a500 = createFakeGoogle([{ method: "DELETE", url: BASE + "/drafts/", reply: Object.assign(new Error("panne"), { status: 500 }) }]);
+  await assert.rejects(() => new Gmail({ auth: a500 }).deleteDraft("x"), (e) => e.status === 500);
+});

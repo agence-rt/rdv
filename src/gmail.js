@@ -108,6 +108,12 @@ class Gmail {
     const res = await this.auth.request(`${BASE}/drafts`, { method: "POST", body: { message } });
     return { draftId: res.id, messageId: res.message && res.message.id };
   }
+
+  /** Supprime un brouillon (rien n'est envoyé). Un brouillon déjà absent (404) n'est pas une erreur. */
+  async deleteDraft(id) {
+    try { await this.auth.request(`${BASE}/drafts/${encodeURIComponent(id)}`, { method: "DELETE" }); }
+    catch (e) { if (e && e.status === 404) return; throw e; }
+  }
 }
 
 module.exports = { Gmail, parseAddresses, decodeWord, normalizeThread, countMessages, hasExternalReply, replySubject, threadIdFromLink, draftLink, buildMime, DEFAULT_QUERY };

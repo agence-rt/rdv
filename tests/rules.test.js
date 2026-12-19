@@ -101,3 +101,16 @@ test("kindFromColor : vide, 7 et 9 = sur site ; 3 et 1 = visio", () => {
   for (const c of ["", "7", "9", undefined, "4"]) assert.equal(kindFromColor(c), "site");
   for (const c of ["3", "1"]) assert.equal(kindFromColor(c), "visio");
 });
+
+test("règles fournies (réglages) : délais, recherche non urgente et horaires de demi-journée", () => {
+  const config = require("../src/config");
+  const R = { ...config.rules, delays: { ...config.rules.delays, urgent: { days: 10 } }, am: { start: "09:00", end: "12:00" }, nonUrgentSearchDays: 21 };
+  const d = parisDate(2026, 12, 21, 10, 0);
+  assert.equal(iso(deadline("urgent", d, R)), iso(parisDate(2026, 12, 31, 10, 0)));
+  assert.equal(iso(searchEnd("urgent", d, R)), iso(parisDate(2026, 12, 31, 10, 0)));
+  assert.equal(iso(searchEnd("non_urgent", d, R)), iso(parisDate(2027, 1, 11, 10, 0)));
+  const [am] = halfDays(mardi, "site", "normal", R);
+  assert.equal(iso(am.start), iso(parisDate(2026, 12, 22, 9, 0)));
+  assert.equal(iso(am.end), iso(parisDate(2026, 12, 22, 12, 0)));
+  assert.equal(iso(halfDays(mardi, "site", "normal")[0].start), iso(parisDate(2026, 12, 22, 8, 30)), "défaut inchangé");
+});

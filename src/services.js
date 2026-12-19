@@ -4,14 +4,17 @@
 
    Sûreté de l'agenda (agenda réel de Rémi) :
    - seules les méthodes prepareMail, confirm et cancel écrivent dans l'agenda, et toujours sur un clic de l'utilisateur ;
-   - confirm et cancel ne touchent QUE les identifiants d'événements enregistrés dans la demande (r.events) ;
-   - prepareMail crée d'abord le brouillon, puis les événements « à confirmer » ; si une création échoue,
-     les événements déjà créés par cet appel sont supprimés et l'erreur est relancée (le brouillon reste, son id est noté).
+   - une seule écriture à la fois par demande (verrou en mémoire) : un second appel concurrent est refusé ;
+   - les événements créés portent extendedProperties.private.agoaRdv = id de la demande ; confirm et cancel ne touchent
+     QUE les ids de r.events, et seulement après avoir relu l'événement et vérifié cette marque ;
+   - prepareMail crée d'abord le brouillon, puis les événements « à confirmer » ; si une création ou l'enregistrement
+     échoue, les événements créés par cet appel et le brouillon sont supprimés et l'erreur est relancée.
    Aucun mail n'est envoyé : seuls des brouillons sont créés.
 
    Réglages (settings.json dans dataDir) : { rules: surcharges partielles de config.rules, mailTemplate }.
-   Les règles fusionnées sont passées au planificateur ; la vitesse et le coefficient vélo s'appliquent aux estimations
-   faites ici. Restent fixés par config.js (lus directement par rules.js / travel.js) : délais, marge de 5 min par trajet.
+   Les règles fusionnées (horaires, délais, marge, vitesse vélo…) sont passées au planificateur et à deadline/searchEnd ;
+   la vitesse et le coefficient vélo s'appliquent aux estimations faites ici. Seul le repli interne de travel.matrix
+   (paire non servie par Google) reste estimé avec la vitesse de config.js.
    Caches (géocodage, trajets) : JSON dans dataDir (geo-cache.json, travel-cache.json). */
 const fs = require("fs");
 const path = require("path");
@@ -37,6 +40,8 @@ const fail = (message, code = "invalid") => Object.assign(new Error(message), { 
 const slotKey = (slot) => new Date(slot.start).toISOString();
 const ptKey = (p) => p.lat + "," + p.lon;
 const isPlain = (v) => v && typeof v === "object" && !Array.isArray(v);
+/** Marque posée par l'application sur ses événements : id de la demande (extendedProperties.private.agoaRdv). */
+const marker = (ev) => s(ev && ev.extendedProperties && ev.extendedProperties.private && ev.extendedProperties.private.agoaRdv);
 const isDraftMsg = (m) => (m.labels || []).includes("DRAFT");
 const fromDomain = (m) => String(m.from && m.from.email || "").toLowerCase().endsWith("@" + config.allowedDomain);
 
@@ -53,6 +58,12 @@ function mergeRules(base, over) {
   return out;
 }
 function check(name, ref, v) {
+  if (/^delays\./.test(name)) {
+    if (v === null && ref === null) return null;
+    const ok = isPlain(v) && ((Number(v.hours) > 0 && Object.keys(v).length === 1) || (Number(v.days) > 0 && Object.keys(v).length === 1));
+    if (!ok) throw fail("Délai invalide : " + name);
+    return v.hours ? { hours: Number(v.hours) } : { days: Number(v.days) };
+  }
   if (typeof ref === "number") {
     const n = Number(v);
     if (!Number.isFinite(n) || n < 0 || (n === 0 && /kmh|coefficient/.test(name))) throw fail("Réglage invalide : " + name);
@@ -91,6 +102,7 @@ class Services {
     this.auth = auth || new GoogleAuth({ clientId: gc.clientId, clientSecret: gc.clientSecret, allowedDomain: config.allowedDomain, openExternal, vault, fetchImpl });
     this.gmail = new Gmail({ auth: this.auth });
     this.reqs = null; this._agenceP = null; this._timer = null;
+    this._locks = new Set();   // demandes en cours d'écriture (propose, prepareMail, confirm, cancel)
     this.geoCache = this._loadMap("geo-cache.json");
     this.travelCache = this._loadMap("travel-cache.json");
     this.geo = new Geo({ fetchImpl, cache: this.geoCache });
@@ -222,7 +234,7 @@ class Services {
     const duree = Number(i.duree) > 0 ? Math.round(Number(i.duree)) : (format === "ag" ? rules.agMinutes : rules.defaultDuration);
     const user = this.auth.user && this.auth.user();
     const r = {
-      code, adresse, format, urgence, duree, dateDemande, dateLimite: deadline(urgence, dateDemande),
+      code, adresse, format, urgence, duree, dateDemande, dateLimite: deadline(urgence, dateDemande, rules),
       origine: L.origine[i.origine] ? i.origine : (threadId ? "mail" : "tel"), lienMail: s(i.lienMail).trim(), threadId,
       contacts: s(i.contacts).trim(), gestionnaire: s(i.gestionnaire).trim(), emailGest: s(i.emailGest).trim(), telGest: s(i.telGest).trim(),
       codePorte: s(i.codePorte).trim(), objet: s(i.objet).trim(), statut: "a_planifier", creneaux: [], retenu: null, events: {},
@@ -232,16 +244,30 @@ class Services {
   }
 
   /** Arrêts de l'agenda de [from, to[ rangés par jour (Paris). */
-  async _stops(from, to, agence) {
+  async _stops(from, to, agence, exclude) {
     const cal = this._calendar(agence);
-    const stops = await cal.toStops(await cal.list(from, to), this.geo);
+    let events = await cal.list(from, to);
+    if (exclude) events = events.filter((ev) => !exclude(ev));
+    const stops = await cal.toStops(events, this.geo);
     const byDay = new Map();
     for (const st of stops) { const k = dayKey(st.start); if (!byDay.has(k)) byDay.set(k, []); byDay.get(k).push(st); }
     return { stops, byDay };
   }
 
+  /** Une seule opération d'écriture à la fois par demande (les appels IPC arrivent en parallèle) : la seconde est refusée. */
+  async _exclusive(id, fn) {
+    const k = s(id);
+    if (this._locks.has(k)) throw fail("Opération déjà en cours pour cette demande", "busy");
+    this._locks.add(k);
+    try { return await fn(); } finally { this._locks.delete(k); }
+  }
+  propose(id) { return this._exclusive(id, () => this._propose(id)); }
+  prepareMail(id, slotKeys) { return this._exclusive(id, () => this._prepareMail(id, slotKeys)); }
+  confirm(id, key) { return this._exclusive(id, () => this._confirm(id, key)); }
+  cancel(id) { return this._exclusive(id, () => this._cancel(id)); }
+
   /** Propose des créneaux. Adresse non reconnue : GeoError « not_found » relancée, rien n'est écrit. */
-  async propose(id) {
+  async _propose(id) {
     const reqs = await this._requests();
     const r = await this._get(id);
     if (Object.keys(r.events || {}).length) throw fail("Des événements sont déjà dans l'agenda pour cette demande : annulez-la avant de proposer d'autres créneaux.");
@@ -250,7 +276,7 @@ class Services {
     const agence = await this._agence(rules);
     const place = r.format === "visio" ? agence : await this.geo.locate(r.adresse);
     const dateDemande = r.dateDemande instanceof Date && !isNaN(r.dateDemande) ? r.dateDemande : now;
-    const { byDay } = await this._stops(now, addDays(searchEnd(r.urgence, dateDemande), LOOKAHEAD_DAYS), agence);
+    const { byDay } = await this._stops(now, addDays(searchEnd(r.urgence, dateDemande, rules), LOOKAHEAD_DAYS), agence);
 
     const travel = this._travel(), estimate = makeEstimate(rules.bike);
     const first = async (a, b) => { const c = travel._cached(a, b); return c !== null ? c : estimate(a, b); };
@@ -277,13 +303,20 @@ class Services {
     return { slots, horsDelai: res.horsDelai, message: res.message };
   }
 
-  /** Journée : arrêts, tracé vert de la tournée (agence → arrêts → agence), tracé rouge p → x → n pour un créneau. */
-  async dayView(key, slot) {
+  /** Journée : arrêts, tracé vert de la tournée (agence → arrêts → agence), tracé rouge p → x → n pour un créneau.
+      `requestId` : les événements « à confirmer » de cette demande (ids de r.events ou marqués agoaRdv = id) sont exclus,
+      pour que `slot.insertAt` corresponde à la tournée vue par le planificateur. */
+  async dayView(key, slot, requestId) {
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s(key));
     if (!m) throw fail("Jour invalide : " + key);
     const [y, mo, d] = m.slice(1).map(Number);
     const rules = this.rules(), agence = await this._agence(rules);
-    const { stops } = await this._stops(parisDate(y, mo, d, 0, 0), parisDate(y, mo, d + 1, 0, 0), agence);
+    let exclude = null;
+    if (requestId) {
+      const r = await this._get(requestId), ids = new Set(Object.values(r.events || {})), rid = s(r.id);
+      exclude = (ev) => ids.has(ev.id) || marker(ev) === rid;
+    }
+    const { stops } = await this._stops(parisDate(y, mo, d, 0, 0), parisDate(y, mo, d + 1, 0, 0), agence, exclude);
     const pts = stops.filter((x) => isTourPoint(x) && dayKey(x.start) === key).sort((a, b) => a.start - b.start).map((x) => x.place);
     const tour = [agence, ...pts, agence];
     const travel = this._travel();
@@ -299,17 +332,26 @@ class Services {
     return { stops, polylineVerte, polylineRouge };
   }
 
-  /** Supprime des événements créés par l'application ; renvoie ceux qui n'ont pas pu l'être ({ clé: id }). */
-  async _removeEvents(entries) {
+  /** Supprime des événements créés par l'application ; renvoie ceux qui n'ont pas pu l'être ({ clé: id }).
+      `requestId` : chaque événement est relu et n'est supprimé que s'il porte la marque de cette demande
+      (le champ Ragic « Événements Google » est modifiable à la main) ; sinon il est laissé intact et compté en échec. */
+  async _removeEvents(entries, requestId) {
     const cal = this._calendar(null), failed = {};
     for (const [k, id] of entries) {
-      try { await cal.remove(id); } catch (e) { failed[k] = id; this.log("événement non supprimé", id, e.message); }
+      try {
+        if (requestId !== undefined) {
+          const ev = await cal.get(id);
+          if (!ev) continue;   // déjà supprimé
+          if (marker(ev) !== s(requestId)) { failed[k] = id; this.log("événement", id, "non créé par AGOA RDV pour la demande", requestId, ": laissé intact"); continue; }
+        }
+        await cal.remove(id);
+      } catch (e) { failed[k] = id; this.log("événement non supprimé", id, e.message); }
     }
     return failed;
   }
 
   /** Brouillon de proposition + un événement « à confirmer » par créneau choisi ; statut en_validation. */
-  async prepareMail(id, slotKeys) {
+  async _prepareMail(id, slotKeys) {
     const reqs = await this._requests();
     const r = await this._get(id);
     if (Object.keys(r.events || {}).length || r.statut === "en_validation" || r.statut === "confirme") throw fail("Le mail a déjà été préparé pour cette demande.");
@@ -345,13 +387,16 @@ class Services {
     const short = ["À confirmer — proposé par AGOA RDV", r.adresse && "Adresse : " + r.adresse, r.lienMail && "Lien du mail : " + r.lienMail].filter(Boolean).join("\n");
     try {
       for (const x of slots) {
-        const ev = await cal.insert({ summary: summaryFor(r), description: short, location: r.adresse || undefined, start: new Date(x.start), end: new Date(x.end), colorId: colorFor(r.format, false) });
+        const ev = await cal.insert({ summary: summaryFor(r), description: short, location: r.adresse || undefined, start: new Date(x.start), end: new Date(x.end), colorId: colorFor(r.format, false), extendedProperties: { private: { agoaRdv: s(r.id) } } });
         if (!ev || !ev.id) throw fail("L'agenda n'a pas renvoyé l'identifiant de l'événement créé.", "google");
         created[slotKey(x)] = ev.id;
       }
     } catch (e) {
       const left = await this._removeEvents(Object.entries(created));
-      try { await reqs.save({ ...r, draftId: draft.draftId || "", events: left }); } catch (e2) { this.log("demande non mise à jour :", e2.message); }
+      const kept = await this._dropDraft(draft);
+      if (kept || Object.keys(left).length) {
+        try { await reqs.save({ ...r, draftId: kept, events: left }); } catch (e2) { this.log("demande non mise à jour :", e2.message); }
+      }
       throw e;
     }
     // (d) enregistrement
@@ -361,13 +406,20 @@ class Services {
       catch (e) { this.log("fil non relu après le brouillon :", e.message); nb = countMessages(thread); }   // brouillons exclus : même compte
     }
     try { await reqs.save({ ...r, events: created, draftId: draft.draftId || "", nbMessagesAuBrouillon: nb, statut: "en_validation" }); }
-    catch (e) { throw await this._undoPrepare(created, e); }
+    catch (e) {
+      const left = await this._removeEvents(Object.entries(created));
+      const kept = await this._dropDraft(draft);
+      if (Object.keys(left).length) e.message += " — événements à supprimer à la main dans l'agenda : " + Object.values(left).join(", ");
+      if (kept) e.message += " — brouillon Gmail à supprimer à la main";
+      throw e;
+    }
     return { draftLink: draftLink(draft.messageId) };
   }
-  async _undoPrepare(created, err) {
-    const left = await this._removeEvents(Object.entries(created));
-    if (Object.keys(left).length) err.message += " — événements à supprimer à la main dans l'agenda : " + Object.values(left).join(", ");
-    return err;
+  /** Retire le brouillon créé par un prepareMail qui a échoué (rien n'est envoyé) ; renvoie son id s'il n'a pas pu l'être. */
+  async _dropDraft(draft) {
+    if (!draft || !draft.draftId) return "";
+    try { await this.gmail.deleteDraft(draft.draftId); return ""; }
+    catch (e) { this.log("brouillon non supprimé", draft.draftId, e.message); return draft.draftId; }
   }
 
   /** Demandes en validation dont le fil contient une réponse extérieure arrivée après le brouillon (statut inchangé). */
@@ -396,15 +448,21 @@ class Services {
   stopReplyTimer() { if (this._timer) { this._timer.clear(this._timer.handle); this._timer = null; } }
 
   /** Confirme un créneau : événement retenu passé en couleur « confirmé » avec la description complète ; les autres supprimés. */
-  async confirm(id, key) {
+  async _confirm(id, key) {
     const reqs = await this._requests();
     const r = await this._get(id);
     if (r.statut !== "en_validation" && r.statut !== "confirme") throw fail("Préparez d'abord le mail de proposition.");
     const k = s(key), evId = (r.events || {})[k];
     const slot = (r.creneaux || []).find((c) => slotKey(c) === k);
     if (!evId || !slot) throw fail("Créneau inconnu pour cette demande : " + k);
-    await this._calendar(null).patch(evId, { colorId: colorFor(r.format, true), description: descriptionFor(r) });
-    const failed = await this._removeEvents(Object.entries(r.events).filter(([kk]) => kk !== k));
+    // déjà confirmée : seul le créneau retenu est accepté (nouvel essai = fin du nettoyage, jamais un autre choix)
+    if (r.statut === "confirme" && (!r.retenu || slotKey(r.retenu) !== k)) throw fail("Demande déjà confirmée sur un autre créneau.");
+    const cal = this._calendar(null);
+    const ev = await cal.get(evId);
+    if (!ev) throw fail("L'événement à confirmer n'existe plus dans l'agenda.", "not_found");
+    if (marker(ev) !== s(r.id)) throw fail("Cet événement n'a pas été créé par AGOA RDV pour cette demande : rien n'est modifié.", "foreign");
+    await cal.patch(evId, { colorId: colorFor(r.format, true), description: descriptionFor(r) });
+    const failed = await this._removeEvents(Object.entries(r.events).filter(([kk]) => kk !== k), r.id);
     await reqs.save({ ...r, events: { [k]: evId, ...failed }, retenu: slot, statut: "confirme" });
     const n = Object.keys(failed).length;
     if (n) throw fail(`Créneau confirmé, mais ${n} événement(s) non retenu(s) n'ont pas pu être supprimés : réessayez.`, "partial");
@@ -412,10 +470,10 @@ class Services {
   }
 
   /** Annule : supprime tous les événements de la demande (et eux seuls), statut annule. */
-  async cancel(id) {
+  async _cancel(id) {
     const reqs = await this._requests();
     const r = await this._get(id);
-    const failed = await this._removeEvents(Object.entries(r.events || {}));
+    const failed = await this._removeEvents(Object.entries(r.events || {}), r.id);
     const n = Object.keys(failed).length;
     await reqs.save({ ...r, events: failed, statut: n ? r.statut : "annule" });
     if (n) throw fail(`${n} événement(s) n'ont pas pu être supprimés de l'agenda : réessayez.`, "partial");

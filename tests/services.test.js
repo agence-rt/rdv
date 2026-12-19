@@ -51,20 +51,25 @@ const hdr = (o) => Object.entries(o).map(([name, value]) => ({ name, value }));
 const gmsg = (id, t, from, extra = {}) => ({ id, internalDate: String(t), labelIds: extra.labels || ["INBOX"], payload: { headers: hdr({ From: from, Subject: extra.subject || "Demande de visite STOUEN7", "Message-ID": `<${id}@mail>` }) } });
 
 /** Faux Agenda + Gmail : événements créés numérotés, fil modifiable. */
-function fakeGoogle({ events = [], failInsertAt = 0 } = {}) {
+function fakeGoogle({ events = [], failInsertAt = 0, listCreated = false } = {}) {
   const thread = { id: THREAD, messages: [gmsg("m1", 1000, "Agence <agence@remithollet.fr>"), gmsg("m2", 2000, "M. Durand <durand@syndic.fr>")] };
   let n = 0, inserts = 0;
+  const store = new Map(events.map((e) => [e.id, e]));   // événements de l'agenda (créés ou existants)
+  const evId = (c) => decodeURIComponent(c.url.slice(CAL.length + 1));
   const auth = createFakeGoogle([
-    { method: "GET", url: CAL + "?", reply: () => ({ items: events }) },
-    { method: "POST", url: CAL, reply: () => { inserts++; if (failInsertAt && inserts === failInsertAt) return Object.assign(new Error("Agenda indisponible"), { status: 500 }); return { id: "ev" + (++n) }; } },
-    { method: "PATCH", url: CAL + "/", reply: (c) => ({ id: c.url.split("/").pop() }) },
-    { method: "DELETE", url: CAL + "/", reply: null },
+    { method: "GET", url: CAL + "?", reply: () => ({ items: listCreated ? [...store.values()] : events }) },
+    { method: "GET", url: CAL + "/", reply: (c) => store.get(evId(c)) || Object.assign(new Error("Not Found"), { status: 404 }) },
+    { method: "POST", url: CAL, reply: (c) => { inserts++; if (failInsertAt && inserts === failInsertAt) return Object.assign(new Error("Agenda indisponible"), { status: 500 }); const ev = { ...c.body, id: "ev" + (++n) }; store.set(ev.id, ev); return { id: ev.id }; } },
+    { method: "PATCH", url: CAL + "/", reply: (c) => Object.assign(store.get(evId(c)) || {}, c.body) },
+    { method: "DELETE", url: CAL + "/", reply: (c) => { store.delete(evId(c)); return null; } },
+    { method: "DELETE", url: GM + "/drafts/", reply: null },
     { method: "GET", url: GM + "/threads/" + THREAD, reply: () => thread },
     { method: "POST", url: GM + "/drafts", reply: () => { thread.messages.push(gmsg("d1", 3000, "agence@remithollet.fr", { labels: ["DRAFT"] })); return { id: "dr1", message: { id: "md1" } }; } }
   ]);
   auth.signedIn = () => true;
   auth.user = () => ({ email: "dieu@remithollet.fr" });
   auth.thread = thread;
+  auth.store = store;
   return auth;
 }
 
@@ -218,7 +223,7 @@ test("adresse non reconnue : propose échoue (not_found), rien écrit dans l'age
   } finally { await t.done(); }
 });
 
-test("prepareMail : échec d'un insert → événements déjà créés supprimés, erreur relancée, brouillon noté, statut inchangé", async () => {
+test("prepareMail : échec d'un insert → événements déjà créés et brouillon supprimés, erreur relancée, statut inchangé", async () => {
   const t = await setup({ mapsKey: null, google: fakeGoogle({ failInsertAt: 2 }) });
   try {
     const r = await t.svc.createRequest(input());
@@ -229,7 +234,8 @@ test("prepareMail : échec d'un insert → événements déjà créés supprimé
     const back = (await t.svc.list())[0];
     assert.equal(back.statut, "proposes");
     assert.deepEqual(back.events, {});
-    assert.equal(back.draftId, "dr1");
+    assert.equal(back.draftId, "");
+    assert.deepEqual(calls(t.auth, "DELETE", GM + "/drafts/").map((c) => c.url), [GM + "/drafts/dr1"]);
   } finally { await t.done(); }
 });
 
@@ -371,4 +377,149 @@ test("preload : mêmes méthodes que IPC_METHODS (canaux rdv:<méthode>)", () =>
   const list = JSON.parse(src.match(/const METHODS = (\[[^\]]*\])/)[1].replace(/\s+/g, " "));
   assert.deepEqual(list, IPC_METHODS);
   for (const m of IPC_METHODS) assert.equal(typeof Services.prototype[m], "function", m);
+});
+
+/* ---------- corrections de revue ---------- */
+
+test("verrou : deux prepareMail simultanés → un seul brouillon, un seul jeu d'événements, tous suivis", async () => {
+  const t = await setup({ mapsKey: null });
+  try {
+    const r = await t.svc.createRequest(input());
+    const p = await t.svc.propose(r.id);
+    const ks = [key(p.slots[0]), key(p.slots[1])];
+    const res = await Promise.allSettled([t.svc.prepareMail(r.id, ks), t.svc.prepareMail(r.id, ks)]);
+    assert.equal(res.filter((x) => x.status === "fulfilled").length, 1);
+    assert.match(res.find((x) => x.status === "rejected").reason.message, /Opération déjà en cours pour cette demande/);
+    assert.equal(calls(t.auth, "POST", GM + "/drafts").length, 1);
+    assert.equal(calls(t.auth, "POST", CAL).length, 2);
+    const back = (await t.svc.list())[0];
+    assert.deepEqual(Object.values(back.events).sort(), ["ev1", "ev2"]);
+    assert.equal(back.statut, "en_validation");
+    await t.svc.prepareMail(r.id, ks).catch(() => {});   // verrou relâché : refus « déjà préparé », pas « en cours »
+    await assert.rejects(t.svc.prepareMail(r.id, ks), /déjà été préparé/);
+  } finally { await t.done(); }
+});
+
+test("verrou : propose pendant prepareMail est refusé ; l'état enregistré reste en_validation", async () => {
+  const t = await setup({ mapsKey: null });
+  try {
+    const r = await t.svc.createRequest(input());
+    const p = await t.svc.propose(r.id);
+    const [a, b] = await Promise.allSettled([t.svc.prepareMail(r.id, [key(p.slots[0])]), t.svc.propose(r.id)]);
+    assert.equal(a.status, "fulfilled");
+    assert.match(b.reason.message, /Opération déjà en cours/);
+    const back = (await t.svc.list())[0];
+    assert.equal(back.statut, "en_validation");
+    assert.deepEqual(Object.values(back.events), ["ev1"]);
+    // une autre demande n'est pas bloquée
+    const r2 = await t.svc.createRequest(input());
+    const [c, d] = await Promise.allSettled([t.svc.propose(r.id), t.svc.propose(r2.id)]);
+    assert.match(c.reason.message, /déjà dans l'agenda/);
+    assert.equal(d.status, "fulfilled");
+  } finally { await t.done(); }
+});
+
+test("confirm après échec partiel : seul le créneau retenu est accepté, l'événement confirmé n'est jamais supprimé", async () => {
+  const t = await setup({ mapsKey: null });
+  try {
+    const r = await t.svc.createRequest(input());
+    const p = await t.svc.propose(r.id);
+    const ks = p.slots.map(key);
+    await t.svc.prepareMail(r.id, ks);                       // ev1, ev2, ev3
+    let pannes = 1;
+    t.auth.on("DELETE", CAL + "/ev1", () => (pannes-- > 0 ? Object.assign(new Error("panne"), { status: 500 }) : (t.auth.store.delete("ev1"), null)));
+    await assert.rejects(t.svc.confirm(r.id, ks[2]), (e) => e.code === "partial");
+    let back = (await t.svc.list())[0];
+    assert.equal(back.statut, "confirme");
+    assert.deepEqual(back.events, { [ks[2]]: "ev3", [ks[0]]: "ev1" });
+    const n = t.auth.calls.filter((c) => c.method !== "GET").length;
+    await assert.rejects(t.svc.confirm(r.id, ks[0]), /déjà confirmée sur un autre créneau/);
+    assert.equal(t.auth.calls.filter((c) => c.method !== "GET").length, n, "aucune écriture");
+    await t.svc.confirm(r.id, ks[2]);                        // nouvel essai : fin du nettoyage
+    back = (await t.svc.list())[0];
+    assert.deepEqual(back.events, { [ks[2]]: "ev3" });
+    assert.ok(t.auth.store.has("ev3") && !t.auth.store.has("ev1"));
+    assert.ok(!calls(t.auth, "DELETE", CAL + "/ev3").length);
+  } finally { await t.done(); }
+});
+
+test("marque agoaRdv : un id d'événement étranger saisi dans Ragic n'est jamais modifié ni supprimé", async () => {
+  const foreign = { id: "rdvRemi", summary: "Rdv de Rémi", start: { dateTime: "2026-12-22T10:00:00+01:00" }, end: { dateTime: "2026-12-22T11:00:00+01:00" } };
+  const t = await setup({ mapsKey: null, google: fakeGoogle({ events: [foreign] }) });
+  try {
+    const r = await t.svc.createRequest(input());
+    const p = await t.svc.propose(r.id);
+    const ks = p.slots.slice(0, 2).map(key);
+    await t.svc.prepareMail(r.id, ks);
+    assert.ok(calls(t.auth, "POST", CAL).every((c) => c.body.extendedProperties.private.agoaRdv === r.id));
+    const reqs = await t.svc._requests();
+    const cur = await reqs.get(r.id);
+    await reqs.save({ ...cur, events: { [ks[0]]: "rdvRemi", [ks[1]]: "ev2" } });   // champ « Événements Google » modifié à la main
+    await assert.rejects(t.svc.confirm(r.id, ks[0]), (e) => e.code === "foreign");
+    await assert.rejects(t.svc.cancel(r.id), (e) => e.code === "partial");
+    assert.equal(calls(t.auth, "PATCH", CAL + "/rdvRemi").length, 0);
+    assert.equal(calls(t.auth, "DELETE", CAL + "/rdvRemi").length, 0);
+    assert.ok(t.auth.store.has("rdvRemi"));
+    assert.ok(!t.auth.store.has("ev2"), "l'événement de la demande est bien supprimé");
+    assert.deepEqual((await reqs.get(r.id)).events, { [ks[0]]: "rdvRemi" });
+  } finally { await t.done(); }
+});
+
+test("prepareMail : échec de l'enregistrement Ragic → événements et brouillon supprimés", async () => {
+  const t = await setup({ mapsKey: null });
+  try {
+    const r = await t.svc.createRequest(input());
+    const p = await t.svc.propose(r.id);
+    const reqs = await t.svc._requests(), orig = reqs.save.bind(reqs);
+    reqs.save = async (x) => { if (x.statut === "en_validation") throw new Error("Ragic indisponible"); return orig(x); };
+    await assert.rejects(t.svc.prepareMail(r.id, p.slots.slice(0, 2).map(key)), /Ragic indisponible/);
+    assert.equal(t.auth.store.size, 0);
+    assert.deepEqual(calls(t.auth, "DELETE", GM + "/drafts/").map((c) => c.url), [GM + "/drafts/dr1"]);
+    reqs.save = orig;
+    assert.equal((await t.svc.list())[0].statut, "proposes");
+  } finally { await t.done(); }
+});
+
+test("réglages : marge, délai urgent et horaires du matin enregistrés sont appliqués", async () => {
+  const first = async (settings) => {
+    const t = await setup({ mapsKey: null });
+    try {
+      if (settings) await t.svc.saveSettings({ rules: settings });
+      const r = await t.svc.createRequest(input());
+      const p = await t.svc.propose(r.id);
+      const timeMax = new URL(calls(t.auth, "GET", CAL + "?")[0].url).searchParams.get("timeMax");
+      return { start: p.slots[0].start.toISOString(), dateLimite: r.dateLimite.toISOString(), timeMax };
+    } finally { await t.done(); }
+  };
+  const def = await first(null);
+  assert.equal(def.start, "2026-12-22T08:00:00.000Z");              // mardi 08:30 + 20 + 5 → 09:00
+  assert.equal((await first({ bike: { marginMin: 15 } })).start, "2026-12-22T08:15:00.000Z");   // 08:30 + 35 → 09:15
+  assert.equal((await first({ am: { start: "09:00", end: "12:00" } })).start, "2026-12-22T08:30:00.000Z");   // 09:00 + 25 → 09:30
+  const d10 = await first({ delays: { urgent: { days: 10 } } });
+  assert.equal(d10.dateLimite, "2026-12-31T08:00:00.000Z");
+  assert.equal(def.dateLimite, "2026-12-28T08:00:00.000Z");
+  assert.equal(d10.timeMax, "2027-01-14T08:00:00.000Z");            // searchEnd (10 j) + 14 j
+  assert.equal(def.timeMax, "2027-01-11T08:00:00.000Z");
+  const t = await setup({ mapsKey: null });
+  try {
+    assert.throws(() => t.svc.saveSettings({ rules: { delays: { urgent: { days: -1 } } } }), /Délai invalide/);
+    assert.throws(() => t.svc.saveSettings({ rules: { am: { start: "9h" } } }), /Heure invalide/);
+  } finally { await t.done(); }
+});
+
+test("dayView(requestId) : les événements « à confirmer » de la demande sont exclus de la tournée", async () => {
+  const t = await setup({ mapsKey: null, google: fakeGoogle({ listCreated: true }) });
+  try {
+    const r = await t.svc.createRequest(input());
+    const p = await t.svc.propose(r.id);
+    await t.svc.prepareMail(r.id, [key(p.slots[0])]);
+    const day = p.slots[0].dayKey;
+    // le faux agenda renvoie les événements créés avec leur dateTime : la tournée sans exclusion les contient
+    const avec = await t.svc.dayView(day);
+    assert.equal(avec.stops.length, 1);
+    const sans = await t.svc.dayView(day, p.slots[0], r.id);
+    assert.equal(sans.stops.length, 0);
+    assert.equal(sans.polylineVerte.length, 2);
+    assert.deepEqual(sans.polylineRouge[1], [p.slots[0].place.lat, p.slots[0].place.lon]);
+  } finally { await t.done(); }
 });

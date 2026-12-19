@@ -246,3 +246,23 @@ test("m6 : un rdv sur site sans adresse lisible (block, couleur 9) compte dans l
   assert.ok(r.slots.length > 0);
   assert.ok(!r.slots.some((s) => halfKey(s) === "2026-12-22/am"));
 });
+
+test("règles fournies : marge de 10 min, horaires du matin 09:30, délai urgent de 11 jours", async () => {
+  const now = at(21, 6);
+  // trajet 25 : défaut 08:30 + 25 + 5 = 09:00 ; marge 10 : 08:30 + 35 = 09:05 → 09:15
+  const t25 = async (a, b) => (meme(a, b) ? 0 : 25);
+  const def = await run({ now, travel: t25 });
+  const m10 = await run({ now, travel: t25, rules: { ...rules, bike: { ...rules.bike, marginMin: 10 } } });
+  assert.equal(iso(def.slots[0].start), iso(at(22, 9, 0)));
+  assert.equal(iso(m10.slots[0].start), iso(at(22, 9, 15)));
+  const am = await run({ now, rules: { ...rules, am: { start: "09:30", end: "12:30" } } });
+  assert.equal(iso(am.slots[0].start), iso(at(22, 10, 0)));
+  // urgent : jours bloqués jusqu'au 30 ; sous 7 jours rien (hors délai), sous 11 jours le 31
+  const full = [];
+  for (const d of [22, 23, 24, 25, 28, 29, 30]) full.push(allday(`2026-12-${d}`, `2026-12-${d + 1}`));
+  const u7 = await run({ now, request: { urgence: "urgent" }, stopsByDay: byDay(full) });
+  assert.equal(u7.horsDelai, true);
+  const u10 = await run({ now, request: { urgence: "urgent" }, stopsByDay: byDay(full), rules: { ...rules, delays: { ...rules.delays, urgent: { days: 11 } } } });
+  assert.equal(u10.horsDelai, false);
+  assert.equal(u10.slots[0].dayKey, "2026-12-31");
+});

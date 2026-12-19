@@ -32,31 +32,34 @@ function addDays(date, n) {
 const weekday = (date) => { const p = parisParts(date); return new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay(); };
 const isWorkday = (day) => rules.workdays.includes(weekday(day));
 
-/** Date limite de réponse selon l'urgence (null pour non_urgent). */
-function deadline(urgence, dateDemande) {
+/** Date limite de réponse selon l'urgence (null pour non_urgent). `R` : règles (réglages fusionnés), défaut config.rules. */
+function deadline(urgence, dateDemande, R = rules) {
+  const delays = (R && R.delays) || rules.delays;
   if (!Object.prototype.hasOwnProperty.call(rules.delays, urgence)) throw new Error("Urgence inconnue : " + urgence);
-  const d = rules.delays[urgence];
+  const d = Object.prototype.hasOwnProperty.call(delays, urgence) ? delays[urgence] : rules.delays[urgence];
   if (!d) return null;
   return d.hours ? new Date(dateDemande.getTime() + d.hours * 3600 * 1000) : addDays(dateDemande, d.days);
 }
 
 /** Fin de la recherche de créneaux : date limite, ou dateDemande + 42 jours pour non_urgent. */
-const searchEnd = (urgence, dateDemande) => deadline(urgence, dateDemande) || addDays(dateDemande, rules.nonUrgentSearchDays);
+const searchEnd = (urgence, dateDemande, R = rules) => deadline(urgence, dateDemande, R) || addDays(dateDemande, (R && R.nonUrgentSearchDays) || rules.nonUrgentSearchDays);
 
 /** Demi-journées utilisables pour un jour et un format. `dernierRecours` : à n'utiliser qu'après tout autre créneau. */
-function halfDays(day, format, urgence) {
+function halfDays(day, format, urgence, R = rules) {
+  R = R || rules;
   if (!isWorkday(day)) return [];
   const { y, m, d } = parisParts(day);
   const make = (half, span, extra) => {
     const [sh, sm] = span.start.split(":").map(Number), [eh, em] = span.end.split(":").map(Number);
     return Object.assign({ half, start: parisDate(y, m, d, sh, sm), end: parisDate(y, m, d, eh, em) }, extra);
   };
-  if (format === "ag") return [make("soir", rules.soir)];
-  if (format === "visio") return [make("am", rules.am), make("pm", rules.pm)];
+  const am = R.am || rules.am, pm = R.pm || rules.pm, soir = R.soir || rules.soir;
+  if (format === "ag") return [make("soir", soir)];
+  if (format === "visio") return [make("am", am), make("pm", pm)];
   const wd = weekday(day);
-  if (wd === 1) return urgence === "critique" ? [make("am", rules.am, { dernierRecours: true })] : [];
-  if (wd === 5) return [make("am", rules.am)];
-  return [make("am", rules.am), make("pm", rules.pm)];
+  if (wd === 1) return urgence === "critique" ? [make("am", am, { dernierRecours: true })] : [];
+  if (wd === 5) return [make("am", am)];
+  return [make("am", am), make("pm", pm)];
 }
 
 /** colorId Google Agenda selon le format (site/visio) et l'état (confirmé ou non). */

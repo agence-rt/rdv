@@ -146,3 +146,17 @@ test("descriptionFor : lignes françaises, lignes vides omises", () => {
   assert.equal(descriptionFor({ adresse: "A", gestionnaire: "G" }), "Adresse : A\nGestionnaire : G");
   assert.equal(descriptionFor({}), "");
 });
+
+test("insert : extendedProperties transmis ; get : événement, ou null si 404/410", async () => {
+  const auth = createFakeGoogle([
+    { method: "POST", url: BASE, reply: { id: "e1" } },
+    { method: "GET", url: BASE + "/e1", reply: { id: "e1", extendedProperties: { private: { agoaRdv: "12" } } } },
+    { method: "GET", url: BASE + "/gone", reply: Object.assign(new Error("gone"), { status: 410 }) },
+    { method: "GET", url: BASE + "/err", reply: Object.assign(new Error("panne"), { status: 500 }) }
+  ]);
+  await mk(auth).insert({ summary: "s", start: new Date("2026-12-22T09:00:00Z"), end: new Date("2026-12-22T10:00:00Z"), extendedProperties: { private: { agoaRdv: "12" } } });
+  assert.deepEqual(auth.calls[0].body.extendedProperties, { private: { agoaRdv: "12" } });
+  assert.equal((await mk(auth).get("e1")).extendedProperties.private.agoaRdv, "12");
+  assert.equal(await mk(auth).get("gone"), null);
+  await assert.rejects(() => mk(auth).get("err"), (e) => e.status === 500);
+});

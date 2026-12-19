@@ -65,10 +65,17 @@ class Calendar {
     return items;
   }
 
-  async insert({ summary, description, location, start, end, colorId }) {
-    const body = { summary, description, location, colorId, start: when(start), end: when(end) };
+  /** `extendedProperties` (facultatif) : ex. { private: { agoaRdv: "<id de demande>" } }, marque des événements créés par l'application. */
+  async insert({ summary, description, location, start, end, colorId, extendedProperties }) {
+    const body = { summary, description, location, colorId, extendedProperties, start: when(start), end: when(end) };
     for (const k of Object.keys(body)) if (body[k] === undefined) delete body[k];
     return this.auth.request(this.base, { method: "POST", body });
+  }
+
+  /** Un événement par son id ; null s'il n'existe plus (404 ou 410). */
+  async get(id) {
+    try { return await this.auth.request(this.base + "/" + encodeURIComponent(id)); }
+    catch (e) { if (e && (e.status === 404 || e.status === 410)) return null; throw e; }
   }
 
   async patch(id, fields) {

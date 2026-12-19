@@ -4,7 +4,7 @@
 
    Principe : pour chaque demi-journée utilisable jusqu'à la date limite, on essaie d'insérer le lieu demandé x
    entre deux points consécutifs de la tournée du jour [agence, arrêts du jour…, agence], au plus tôt.
-   MARGE_MIN (5 min) s'ajoute à chaque trajet non nul (même lieu : ni trajet ni marge).
+   La marge (rules.bike.marginMin, défaut MARGE_MIN = 5 min) s'ajoute à chaque trajet non nul (même lieu : ni trajet ni marge).
    Les arrêts « block » et les AG sans lieu occupent du temps mais ne sont pas des points de la tournée.
    Les heures de début sont arrondies au quart d'heure supérieur (les décalages de Paris sont des heures pleines :
    arrondir l'instant UTC revient à arrondir l'heure murale).
@@ -36,7 +36,7 @@ const dayKey = (date) => { const p = parisParts(date); return `${p.y}-${pad(p.m)
 const ceilQuarter = (t) => Math.ceil(t / QUART) * QUART;
 const overlaps = (s, e, stop) => s < stop.end.getTime() && e > stop.start.getTime();
 /** Temps de trajet + marge (pas de marge sans déplacement). */
-const legMin = (min) => (min > 0 ? min + MARGE_MIN : 0);
+const legMin = (min, marge = MARGE_MIN) => (min > 0 ? min + marge : 0);
 /** Arrêt qui est un point de la tournée (lieu connu). */
 const isTourPoint = (s) => (s.kind === "site" || s.kind === "visio" || s.kind === "ag") && !!s.place;
 
@@ -84,10 +84,10 @@ function tourFor(dayStops, h, agence) {
     et en repart ensuite. Le rdv, trajet aller et trajet retour compris, ne doit donc pas les chevaucher ;
     s'il les chevauche, le départ est repoussé après l'arrêt (début = fin de l'arrêt + trajet aller, au quart d'heure). */
 async function evaluate(ctx, travel) {
-  const { h, tour, i, x, dureeMin, earliest, dayStops } = ctx;
+  const { h, tour, i, x, dureeMin, earliest, dayStops, marge } = ctx;
   const p = tour[i], n = tour[i + 1];
   const [tpx, txn, tpn] = await Promise.all([travel(p.place, x), travel(x, n.place), travel(p.place, n.place)]);
-  const aller = legMin(tpx) * MIN, retour = legMin(txn) * MIN, duree = dureeMin * MIN;
+  const aller = legMin(tpx, marge) * MIN, retour = legMin(txn, marge) * MIN, duree = dureeMin * MIN;
   const libres = dayStops.filter((s) => !isTourPoint(s) && s.kind !== "allday");
   let start = ceilQuarter(Math.max(p.end + aller, h.start.getTime(), earliest));
   for (let guard = 0; guard < 50; guard++) {
@@ -117,7 +117,7 @@ async function evaluateAg(ctx, travel) {
   const h0 = h.start.getTime();
   let start = h0;
   const prev = lastTourStopBefore(dayStops, h0);
-  if (prev) start = ceilQuarter(Math.max(start, prev.end.getTime() + legMin(await travel(prev.place, x)) * MIN));
+  if (prev) start = ceilQuarter(Math.max(start, prev.end.getTime() + legMin(await travel(prev.place, x), ctx.marge) * MIN));
   const end = start + dureeMin * MIN;
   if (start < earliest || end > h.end.getTime()) return null;
   if (dayStops.some((s) => s.kind !== "allday" && (s.start.getTime() >= h0 || overlaps(start, end, s)))) return null;
@@ -140,11 +140,11 @@ function pairsOf(ctx) {
 const isRdv = (s) => s.kind === "site" || s.kind === "visio" || (s.kind === "block" && kindFromColor(s.colorId || "") === "site");
 
 /** Candidats d'une demi-journée (un par position d'insertion valide). */
-async function candidatesInHalf({ h, dayStops, x, agence, format, dureeMin, earliest, maxPerHalf, travel }) {
+async function candidatesInHalf({ h, dayStops, x, agence, format, dureeMin, earliest, maxPerHalf, travel, marge }) {
   const hs = h.start.getTime(), he = h.end.getTime();
   const rdvs = dayStops.filter((s) => isRdv(s) && overlaps(hs, he, s));
   if (rdvs.length >= maxPerHalf) return [];
-  const base = { h, dayStops, x, agence, dureeMin, earliest, nb: rdvs.length + 1 };
+  const base = { h, dayStops, x, agence, dureeMin, earliest, marge, nb: rdvs.length + 1 };
   if (format === "ag") {
     const tour = tourFor(dayStops, h, agence);
     const ctx = Object.assign({ ag: true, tour, i: tour.length - 2 }, base);
@@ -163,7 +163,7 @@ async function candidatesInHalf({ h, dayStops, x, agence, format, dureeMin, earl
 
 /** Tous les candidats jour par jour, de `earliest` à la fin du jour `last`.
     `limit` : fin au plus tard (ou null) ; `after` : fin strictement après (recherche hors délai, ou null). */
-async function search({ request, x, agence, stopsByDay, blocked, travel, earliest, last, limit, after, maxPerHalf, dureeMin }) {
+async function search({ request, x, agence, stopsByDay, blocked, travel, earliest, last, limit, after, maxPerHalf, dureeMin, rules, marge }) {
   const out = [];
   const p0 = parisParts(new Date(earliest)), lastKey = dayKey(last);
   for (let k = 0; ; k++) {
@@ -172,8 +172,8 @@ async function search({ request, x, agence, stopsByDay, blocked, travel, earlies
     if (key > lastKey) break;
     if (!isWorkday(day) || blocked.has(key)) continue;
     const dayStops = stopsByDay.get(key) || [];
-    for (const h of halfDays(day, request.format, request.urgence)) {
-      const cands = await candidatesInHalf({ h, dayStops, x, agence, format: request.format, dureeMin, earliest, maxPerHalf, travel });
+    for (const h of halfDays(day, request.format, request.urgence, rules)) {
+      const cands = await candidatesInHalf({ h, dayStops, x, agence, format: request.format, dureeMin, earliest, maxPerHalf, travel, marge });
       for (const c of cands) if ((limit == null || c.end <= limit) && (after == null || c.end > after)) out.push(c);
     }
   }
@@ -282,13 +282,14 @@ function delayWording(urgence, rules) {
  */
 async function proposeSlots({ request, place, stopsByDay = new Map(), travel, now, agence, rules = config.rules, count = 3, refine }) {
   const dateDemande = request.dateDemande || now;
-  const dl = deadline(request.urgence, dateDemande);
-  const end = searchEnd(request.urgence, dateDemande);
+  const dl = deadline(request.urgence, dateDemande, rules);
+  const end = searchEnd(request.urgence, dateDemande, rules);
+  const marge = rules.bike && Number.isFinite(rules.bike.marginMin) ? rules.bike.marginMin : MARGE_MIN;
   const x = request.format === "visio" ? agence : place;
   const dureeMin = request.duree || (request.format === "ag" ? rules.agMinutes : rules.defaultDuration);
   const common = {
     request, x, agence, stopsByDay, blocked: blockedDays(stopsByDay), travel: memo(travel),
-    earliest: ceilQuarter(now.getTime() + 2 * 60 * MIN), maxPerHalf: rules.maxPerHalfDay || 3, dureeMin
+    earliest: ceilQuarter(now.getTime() + 2 * 60 * MIN), maxPerHalf: rules.maxPerHalfDay || 3, dureeMin, rules, marge
   };
 
   const choose = async (cands, inWindow) =>
