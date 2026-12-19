@@ -559,3 +559,40 @@ test("réglages : saveSettings({ reset: true }) rétablit les valeurs par défau
     assert.match(s.mailTemplate, /^Bonjour,/);
   } finally { await t.done(); }
 });
+
+test("updateRequest : champs corrigés, dateLimite recalculée, créneaux effacés, retour à « À planifier »", async () => {
+  const t = await setup({ mapsKey: null });
+  try {
+    const r = await t.svc.createRequest(input());
+    await t.svc.propose(r.id);
+    assert.equal((await t.svc.list())[0].statut, "proposes");
+    const u = await t.svc.updateRequest(r.id, { adresse: "12 rue de Constantinople 75008 Paris", urgence: "critique", duree: 90, gestionnaire: "Mme Martin", format: "site" });
+    assert.equal(u.statut, "a_planifier");
+    assert.deepEqual(u.creneaux, []);
+    assert.equal(u.dateLimite.toISOString(), deadline("critique", u.dateDemande).toISOString());
+    const back = (await t.svc.list())[0];
+    assert.equal(back.adresse, "12 rue de Constantinople 75008 Paris");
+    assert.equal(back.urgence, "critique");
+    assert.equal(back.duree, 90);
+    assert.equal(back.gestionnaire, "Mme Martin");
+    assert.equal(back.creneaux.length, 0);
+    assert.equal(back.code, "STOUEN7", "le code n'est pas modifiable");
+    await assert.rejects(() => t.svc.updateRequest(r.id, { urgence: "x" }), /Urgence inconnue/);
+    await assert.rejects(() => t.svc.updateRequest(r.id, { adresse: "" }), /Adresse manquante/);
+  } finally { await t.done(); }
+});
+
+test("updateRequest : refusée quand le mail est préparé, confirmée ou annulée ; verrou par demande", async () => {
+  const t = await setup({ mapsKey: null });
+  try {
+    const r = await t.svc.createRequest(input());
+    const p = await t.svc.propose(r.id);
+    await t.svc.prepareMail(r.id, [key(p.slots[0])]);
+    await assert.rejects(() => t.svc.updateRequest(r.id, { adresse: "ailleurs" }), /Modification impossible : la demande est déjà en cours de validation/);
+    await t.svc.cancel(r.id);
+    await assert.rejects(() => t.svc.updateRequest(r.id, { adresse: "ailleurs" }), /Modification impossible/);
+    const r2 = await t.svc.createRequest(input({ code: "AUTRE1" }));
+    const [a, b] = await Promise.allSettled([t.svc.updateRequest(r2.id, { duree: 30 }), t.svc.updateRequest(r2.id, { duree: 45 })]);
+    assert.equal([a, b].filter((x) => x.status === "rejected" && /déjà en cours/.test(x.reason.message)).length, 1);
+  } finally { await t.done(); }
+});

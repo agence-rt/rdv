@@ -6,7 +6,7 @@ const fs = require("fs");
 const path = require("path");
 const { JSDOM } = require("jsdom");
 const { initApp } = require("../renderer/app.js");
-const { mapsUrl } = require("../renderer/map.js");
+const { mapsUrl, truncated, tipNode } = require("../renderer/map.js");
 
 const NOW = new Date("2026-12-21T08:00:00.000Z");   // lundi 21 décembre 2026, 09:00 à Paris
 const HTML = fs.readFileSync(path.join(__dirname, "..", "renderer", "index.html"), "utf8");
@@ -33,12 +33,13 @@ function boot(over = {}) {
     prepareMail: rec("prepareMail", () => ({ draftLink: "https://mail.google.com/mail/u/0/#drafts?compose=md1" })),
     confirm: rec("confirm"), cancel: rec("cancel"), setMapsKey: rec("setMapsKey"), signIn: rec("signIn"), signOut: rec("signOut"),
     getSettings: rec("getSettings", settings), saveSettings: rec("saveSettings", settings),
+    updateRequest: rec("updateRequest", (id, p) => req({ id, ...p })),
     parseThreadLink: rec("parseThreadLink", () => null), recentThreads: rec("recentThreads", () => []),
     onReplies: (fn) => { agoa._push = fn; return () => {}; },
   };
   for (const [k, fn] of Object.entries(over)) agoa[k] = rec(k, fn);   // les surcharges sont journalisées aussi
   const mapCalls = [];
-  const mapApi = { mapsUrl, create: () => ({}), drawDay: (m, d) => mapCalls.push(d), refresh: () => {} };
+  const mapApi = { mapsUrl, truncated, create: () => ({}), drawDay: (m, d) => mapCalls.push(d), refresh: () => {} };
   const ctl = initApp(dom.window.document, agoa, { mapApi, now: () => NOW });
   const doc = dom.window.document, w = dom.window;
   const $ = (s) => doc.querySelector(s), $$ = (s) => [...doc.querySelectorAll(s)];
@@ -239,4 +240,63 @@ test("planning : semaine du lundi au vendredi, événements aux couleurs de l'ag
   const ev = t.$(".cal-event");
   assert.equal(ev.dataset.color, "4");
   assert.match(ev.textContent, /STOUEN7 — visite/);
+});
+
+test("infobulle de carte : un titre d'agenda est du texte, jamais du HTML", () => {
+  const dom = new JSDOM("<!doctype html><body></body>");
+  globalThis.document = dom.window.document;
+  try {
+    const n = tipNode("<img src=x onerror=1>");
+    assert.equal(n.textContent, "<img src=x onerror=1>");
+    assert.equal(n.querySelector("img"), null);
+    assert.equal(n.children.length, 0);
+  } finally { delete globalThis.document; }
+});
+
+test("lien Google Maps : truncated() signale les arrêts au-delà de 9", () => {
+  const mk = (n) => Array.from({ length: n }, (_v, i) => ({ kind: "site", place: { lat: 48 + i, lon: 2 } }));
+  assert.equal(truncated(mk(9)), 0);
+  assert.equal(truncated(mk(12)), 3);
+});
+
+test("propose échoue après création : formulaire de modification avec l'erreur près de l'adresse ; renvoi = updateRequest puis propose", async () => {
+  let fail = true;
+  const t = boot({
+    propose: async () => { if (fail) throw Object.assign(new Error("Adresse non reconnue : corrigez-la"), { code: "not_found" }); return { slots: [slot(9), slot(10), slot(14)], horsDelai: false, message: "" }; }
+  });
+  await t.ready;
+  t.click('[data-view="form"]');
+  t.type("#f-code", "STOUEN7"); t.type("#f-adresse", "xxxx");
+  t.click("#btn-create");
+  await t.wait(12);
+  assert.match(t.$("#f-adresse-err").textContent, /Adresse non reconnue : corrigez-la/);
+  assert.match(t.$("#f-title").textContent, /Modifier la demande STOUEN7/);
+  assert.equal(t.$("#f-adresse").value, "xxxx");
+  assert.equal(t.calls.filter((c) => c[0] === "createRequest").length, 1);
+  fail = false;
+  t.type("#f-adresse", "7 avenue de Saint-Ouen 75018 Paris");
+  t.click("#btn-create");
+  await t.wait(12);
+  assert.equal(t.calls.filter((c) => c[0] === "createRequest").length, 1, "pas de doublon");
+  const up = t.calls.find((c) => c[0] === "updateRequest");
+  assert.equal(up[1], "r1");
+  assert.equal(up[2].adresse, "7 avenue de Saint-Ouen 75018 Paris");
+  assert.equal(t.$$(".slot-card").length, 3);
+});
+
+test("« Modifier » sur une demande à planifier : formulaire prérempli, updateRequest appelé", async () => {
+  const t = boot({ list: async () => [req({ id: "r5", adresse: "adresse fausse", statut: "a_planifier" }), req({ id: "r6", statut: "confirme" })] });
+  await t.ready;
+  t.click('[data-view="demandes"]');
+  await t.wait();
+  assert.equal(t.$$(".btn-edit").length, 1, "pas de Modifier sur une demande confirmée");
+  t.click(t.$(".btn-edit"));
+  await t.wait();
+  assert.equal(t.$("#f-adresse").value, "adresse fausse");
+  assert.equal(t.$("#f-code").readOnly, true);
+  t.type("#f-adresse", "7 avenue de Saint-Ouen 75018 Paris");
+  t.click("#btn-create");
+  await t.wait(12);
+  assert.equal(t.calls.find((c) => c[0] === "updateRequest")[1], "r5");
+  assert.equal(t.calls.filter((c) => c[0] === "propose").length, 1);
 });

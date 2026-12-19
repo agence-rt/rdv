@@ -147,7 +147,11 @@
       const m = mapFor(name, elId);
       if (m && mapApi) mapApi.drawDay(m, { stops: data.stops || [], polylineVerte: data.polylineVerte, polylineRouge: data.polylineRouge, agence: agenceFrom(data.polylineVerte), nouveau: data.nouveau });
       const a = $("#" + linkId);
-      if (a && mapApi) a.setAttribute("href", mapApi.mapsUrl(agenceAdresse(), linkStops || data.stops || []));
+      if (a && mapApi) {
+        const st = linkStops || data.stops || [];
+        a.setAttribute("href", mapApi.mapsUrl(agenceAdresse(), st));
+        const nt = $("#" + linkId + "-notice"); if (nt) nt.hidden = !(mapApi.truncated && mapApi.truncated(st) > 0);
+      }
     }
     async function ensureSettings() { if (!S.settings) { try { S.settings = await agoa.getSettings(); } catch (e) { /* adresse par défaut */ } } }
 
@@ -251,6 +255,7 @@
       const btn = (cls, text, fn) => { const b = el("button", { type: "button", class: cls, text }); b.addEventListener("click", () => act([...row.querySelectorAll("button")], () => fn(b))); return b; };
       if (r.statut === "a_planifier") acts.append(btn("btn-propose primary", "Chercher des créneaux", () => openProposition(r, true)));
       if (r.statut === "proposes") acts.append(btn("btn-view primary", "Voir les créneaux", () => openProposition(r, false)));
+      if (r.statut === "a_planifier" || r.statut === "proposes") acts.append(btn("btn-edit", "Modifier", () => openEdit(r)));
       if (r.statut === "en_validation") {
         for (const k of Object.keys(r.events || {})) {
           const sl = (r.creneaux || []).find((c) => slotKey(c) === k) || { start: k, end: k };
@@ -281,11 +286,12 @@
     let lookupSeq = 0;
     function buildForm() {
       const v = clear($("#view-form"));
-      v.append(el("h2", { text: "Nouvelle demande de rendez-vous" }),
+      v.append(el("h2", { id: "f-title", text: "Nouvelle demande de rendez-vous" }),
         el("div", { class: "form" },
           field("Code immeuble", "f-code", { autocomplete: "off", placeholder: "ex. STOUEN7" }),
           el("p", { id: "f-lookup-msg", class: "hint warn" }),
           field("Adresse exacte", "f-adresse", { placeholder: "7 avenue de Saint-Ouen 75018 Paris" }),
+          el("p", { id: "f-adresse-err", class: "hint warn" }),
           el("div", { class: "cols" },
             el("label", { class: "fld" }, el("span", { text: "Format" }), select("f-format", LABELS.format, "site")),
             el("label", { class: "fld" }, el("span", { text: "Urgence" }), select("f-urgence", LABELS.urgence, "normal")),
@@ -359,13 +365,32 @@
         telGest: v("f-tel-gest"), codePorte: v("f-code-porte"), objet: v("f-objet")
       };
       await act(btn, async () => {
-        const r = await agoa.createRequest(input);
+        let r;
+        if (S.editId) {
+          const { code, lienMail, threadId, origine, ...patch } = input;
+          r = await agoa.updateRequest(S.editId, patch);
+        } else r = await agoa.createRequest(input);
+        $("#f-adresse-err").textContent = "";
         try { await openProposition(r, true); }
-        catch (e) { await show("demandes"); throw Object.assign(new Error(e.message + " La demande est enregistrée (à planifier)."), { code: e.code }); }
-        buildForm();
+        catch (e) { await openEdit(r, e.message); toast(e.message); return; }
+        S.editId = null; buildForm();
       });
     }
-    ENTER.form = () => { if (!$("#f-code")) buildForm(); };
+    /** Formulaire prérempli pour corriger une demande « À planifier » ou « Créneaux proposés » ; `error` s'affiche près de l'adresse. */
+    async function openEdit(r, error) {
+      buildForm(); S.editId = r.id;
+      const set = (id, v) => { $("#" + id).value = v == null ? "" : String(v); };
+      $("#f-title").textContent = "Modifier la demande " + r.code;
+      set("f-code", r.code); $("#f-code").readOnly = true;
+      set("f-adresse", r.adresse); set("f-format", r.format); set("f-urgence", r.urgence); set("f-duree", r.duree); set("f-origine", r.origine || "tel");
+      set("f-objet", r.objet); set("f-contacts", r.contacts); set("f-gestionnaire", r.gestionnaire); set("f-email-gest", r.emailGest);
+      set("f-tel-gest", r.telGest); set("f-code-porte", r.codePorte); set("f-lien", r.lienMail); set("f-thread", r.threadId);
+      $("#f-lien").readOnly = true; $("#btn-pick-thread").hidden = true;
+      $("#btn-create").textContent = "Enregistrer et chercher des créneaux";
+      $("#f-adresse-err").textContent = error || "";
+      S.keepEdit = true; await show("form"); S.keepEdit = false;
+    }
+    ENTER.form = () => { if (!$("#f-code") || (S.editId && !S.keepEdit)) { S.editId = null; buildForm(); } };
 
     /* ---------- proposition ---------- */
     function buildProp() {
@@ -380,7 +405,7 @@
         el("div", { class: "pane map-pane" },
           el("div", { class: "toolbar" }, el("strong", { text: "Tournée" }), el("span", { class: "grow" }), el("a", { id: "btn-gmaps", class: "linkbtn", href: "#", target: "_blank", rel: "noopener", text: "Ouvrir dans Google Maps" })),
           el("div", { id: "map-prop", class: "map" }),
-          el("p", { class: "legend" }, el("span", { class: "sw sw-green" }), " trajet existant   ", el("span", { class: "sw sw-red" }), " ajout proposé"))));
+          el("p", { class: "legend" }, el("span", { class: "sw sw-green" }), " trajet existant   ", el("span", { class: "sw sw-red" }), " ajout proposé ", el("span", { id: "btn-gmaps-notice", class: "warn", hidden: true, text: "— Google Maps : 9 étapes max, tournée tronquée" })))));
     }
     /** Ouvre l'écran Proposition ; `compute` : lance la recherche de créneaux (sinon affiche ceux déjà enregistrés). */
     async function openProposition(r, compute) {
@@ -504,7 +529,8 @@
     async function saveSettings(btn) {
       const n = { kmh: num("s-kmh"), coefficient: num("s-coef"), marginMin: num("s-margin"), critique: num("s-d-critique"), urgent: num("s-d-urgent"), normal: num("s-d-normal"),
         nonUrgentSearchDays: num("s-d-nonurgent"), defaultDuration: num("s-duree"), agMinutes: num("s-ag") };
-      if (Object.values(n).some((x) => !(x > 0) && !Number.isFinite(x)) || n.kmh <= 0 || n.coefficient <= 0 || Object.values(n).some((x) => Number.isNaN(x))) { toast("Réglages invalides : vérifiez les nombres saisis."); return; }
+      const invalid = Object.entries(n).some(([k, x]) => !Number.isFinite(x) || (k === "marginMin" ? x < 0 : x <= 0));   // nombres > 0 ; marge ≥ 0
+      if (invalid) { toast("Réglages invalides : vérifiez les nombres saisis."); return; }
       const t = (id) => $("#" + id).value;
       const payload = { rules: {
         bike: { kmh: n.kmh, coefficient: n.coefficient, marginMin: n.marginMin },

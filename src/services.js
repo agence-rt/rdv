@@ -337,6 +337,26 @@ class Services {
     return { stops, polylineVerte, polylineRouge };
   }
 
+  /** Corrige une demande avant toute proposition au gestionnaire (« À planifier » ou « Créneaux proposés »).
+      Les créneaux sont effacés (ils ne correspondent plus) et la demande revient à « À planifier ». */
+  updateRequest(id, patch) { return this._exclusive(id, () => this._updateRequest(id, patch)); }
+  async _updateRequest(id, patch) {
+    const r = await this._get(id), p = patch || {}, L = config.labels, rules = this.rules();
+    if (r.statut !== "a_planifier" && r.statut !== "proposes") throw fail("Modification impossible : la demande est déjà " + (L.statut[r.statut] || r.statut).toLowerCase() + ".");
+    if (Object.keys(r.events || {}).length) throw fail("Modification impossible : des événements sont déjà dans l'agenda pour cette demande.");
+    const has = (k) => p[k] !== undefined;
+    const next = { ...r };
+    for (const k of ["adresse", "contacts", "gestionnaire", "emailGest", "telGest", "codePorte", "objet"]) if (has(k)) next[k] = s(p[k]).trim();
+    if (has("format")) { if (!L.format[p.format]) throw fail("Format inconnu : " + p.format); next.format = p.format; }
+    if (has("urgence")) { if (!L.urgence[p.urgence]) throw fail("Urgence inconnue : " + p.urgence); next.urgence = p.urgence; }
+    if (has("duree")) { const d = Math.round(Number(p.duree)); if (!(d > 0)) throw fail("Durée invalide."); next.duree = d; }
+    if (!next.adresse && next.format !== "visio") throw fail("Adresse manquante.");
+    const dd = r.dateDemande instanceof Date && !isNaN(r.dateDemande) ? r.dateDemande : this.now();
+    next.dateLimite = deadline(next.urgence, dd, rules);
+    next.creneaux = []; next.retenu = null; next.statut = "a_planifier";
+    return (await this._requests()).save(next);
+  }
+
   /** Supprime des événements créés par l'application ; renvoie ceux qui n'ont pas pu l'être ({ clé: id }).
       `requestId` : chaque événement est relu et n'est supprimé que s'il porte la marque de cette demande
       (le champ Ragic « Événements Google » est modifiable à la main) ; sinon il est laissé intact et compté en échec. */
@@ -509,6 +529,6 @@ class Services {
 
 /** Méthodes exposées par IPC (canal « rdv:<méthode> »). */
 const IPC_METHODS = ["state", "lookup", "list", "createRequest", "propose", "dayView", "prepareMail", "checkReplies", "confirm", "cancel",
-  "setMapsKey", "getSettings", "saveSettings", "signIn", "signOut", "recentThreads", "previewMail", "parseThreadLink"];
+  "setMapsKey", "getSettings", "saveSettings", "signIn", "signOut", "recentThreads", "previewMail", "parseThreadLink", "updateRequest"];
 
 module.exports = { Services, IPC_METHODS, mergeRules, makeEstimate, slotKey };
