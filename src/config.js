@@ -41,6 +41,14 @@ module.exports = {
       }
     },
     /* feuille existante, en lecture */
-    immeubles: { path: "/agoa/3", fields: { code: { label: "code" }, syndic: { label: "syndic" }, emailGest: { label: "E-mail gestionnaire", optional: true } } }
+    immeubles: {
+      path: "/agoa/3",
+      fields: { code: { label: "code" }, syndic: { label: "syndic" }, emailGest: { label: "E-mail gestionnaire", optional: true } },
+      /* identifiants réels des champs de la feuille Immeubles (lecture) */
+      ids: {
+        code: 1000020, adresse: 1000021, codePostal: 1000833, syndic: 1000035, gestionnaire: 1000036, telGest: 1000906, emailGest: 1000850,
+        assistante: 1000037, telAssist: 1000907, emailAssist: 1000851, codePorte: 1000038, contactLoge: 1000039, contactCS: 1000040
+      }
+    }
   }
 };
