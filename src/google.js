@@ -7,6 +7,7 @@ const http = require("http");
 const AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const REVOKE_URL = "https://oauth2.googleapis.com/revoke";
+const SCOPES = ["openid", "email", "profile", "https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/calendar.events"];
 const GMAIL_SEND = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send";
 
 /** Identifiants OAuth : fichier google-client.json (dans l'ordre des candidats), sinon variables GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET. */
@@ -26,7 +27,7 @@ const PAGE = (title, msg) => `<!doctype html><meta charset="utf-8"><title>${titl
 
 class GoogleAuth {
   constructor({ clientId, clientSecret, scopes, allowedDomain, openExternal, vault, fetchImpl, timeoutMs }) {
-    this.clientId = clientId; this.clientSecret = clientSecret; this.scopes = scopes; this.domain = allowedDomain;
+    this.clientId = clientId; this.clientSecret = clientSecret; this.scopes = scopes || SCOPES; this.domain = allowedDomain;
     this.openExternal = openExternal; this.vault = vault; this.fetch = fetchImpl || ((...a) => fetch(...a));
     this.timeoutMs = timeoutMs || 5 * 60 * 1000; this.access = null;
   }
@@ -72,7 +73,7 @@ class GoogleAuth {
     const redirect = `http://127.0.0.1:${server.address().port}/callback`;
     try {
       const q = new URLSearchParams({
-        client_id: this.clientId, redirect_uri: redirect, response_type: "code", scope: this.scopes.join(" "),
+        client_id: this.clientId, redirect_uri: redirect, response_type: "code", scope: SCOPES.join(" "),
         code_challenge: challenge, code_challenge_method: "S256", state, access_type: "offline", prompt: "consent", hd: this.domain
       });
       await this.openExternal(`${AUTH_URL}?${q}`);
@@ -80,8 +81,9 @@ class GoogleAuth {
       const tok = await this._token({ code, client_id: this.clientId, client_secret: this.clientSecret, redirect_uri: redirect, grant_type: "authorization_code", code_verifier: verifier });
       const profile = this._checkProfile(decodeIdToken(tok.id_token));
       if (!tok.refresh_token) throw new AuthError("token", "Google n’a pas fourni de session durable. Réessayez.");
-      if (tok.scope && !String(tok.scope).includes("gmail.modify"))
-        throw new AuthError("scope", "Le droit de lire et modifier les e-mails n’a pas été accordé. Recommencez et cochez TOUTES les cases sur l’écran Google.");
+      const granted = String(tok.scope || "");
+      if (!granted.includes("gmail.modify") || !granted.includes("calendar.events"))
+        throw new AuthError("scope", "AGOA RDV a besoin de lire et modifier vos e-mails et votre agenda, et un de ces droits n’a pas été accordé. Recommencez et cochez TOUTES les cases sur l’écran Google.");
       profile.canSend = String(tok.scope || "").includes("gmail.send");
       this.vault.set("google_refresh", tok.refresh_token);
       this.vault.set("google_profile", JSON.stringify(profile));
@@ -120,7 +122,7 @@ class GoogleAuth {
     if (refresh) { try { await this.fetch(REVOKE_URL, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token: refresh }).toString() }); } catch (e) { /* sans importance */ } }
   }
 
-  /** Appel authentifié générique (Agenda, Gmail, Routes…) : renvoie la Response ; 401 → reconnexion demandée. */
+  /** Appel authentifié générique (Agenda, Gmail, Routes…) : renvoie le JSON (null pour un 204). 401 ou droit manquant → reconnexion demandée. */
   async request(url, { method = "GET", headers = {}, body } = {}) {
     const token = await this.accessToken();
     const res = await this.fetch(url, {
@@ -128,7 +130,16 @@ class GoogleAuth {
       body: body === undefined ? undefined : (typeof body === "string" ? body : JSON.stringify(body))
     });
     if (res.status === 401) { this.access = null; throw new AuthError("needs_reauth", "Session Google expirée : reconnectez-vous."); }
-    return res;
+    if (res.status === 204) return null;
+    if (!res.ok) {
+      const j = await res.json().catch(() => ({}));
+      if (res.status === 403 && /scope|insufficient|permission/i.test(JSON.stringify(j))) {   // session sans le droit voulu : on l'oublie pour obtenir une autorisation complète
+        this.forget && this.forget();
+        throw new AuthError("needs_reauth", "La session Google n’a pas tous les droits nécessaires. Reconnectez-vous et cochez TOUS les droits demandés (e-mails et agenda).");
+      }
+      throw new AuthError("google", (j.error && j.error.message) || "Google a répondu " + res.status);
+    }
+    return res.json().catch(() => null);
   }
 
   async sendMail({ to, subject, body }) {
@@ -159,4 +170,4 @@ function buildMime({ to, subject, body }) {
   ].join("\r\n");
 }
 
-module.exports = { GoogleAuth, readGoogleClient, AuthError, buildMime, decodeIdToken, pkcePair, b64url };
+module.exports = { GoogleAuth, SCOPES, readGoogleClient, AuthError, buildMime, decodeIdToken, pkcePair, b64url };
