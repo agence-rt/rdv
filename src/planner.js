@@ -309,4 +309,4 @@ async function proposeSlots({ request, place, stopsByDay = new Map(), travel, no
   return { slots, horsDelai: slots.length > 0, message };
 }
 
-module.exports = { proposeSlots, detour, dayKey };
+module.exports = { proposeSlots, detour, dayKey, isTourPoint };

@@ -44,8 +44,11 @@ module.exports = {
         dateLimite: "Date limite", origine: "Origine", lienMail: "Lien mail", threadId: "Thread ID",
         contacts: "Contacts sur place", gestionnaire: "Gestionnaire", emailGest: "E-mail gestionnaire", telGest: "Téléphone gestionnaire", codePorte: "Code porte",
         statut: "Statut", creneaux: "Créneaux proposés", retenu: "Créneau retenu", events: "Événements Google", draftId: "Brouillon ID",
-        messagesAuBrouillon: "Messages au brouillon", saisiPar: "Saisi par", notes: "Notes"
-      }
+        messagesAuBrouillon: "Messages au brouillon", saisiPar: "Saisi par", notes: "Notes",
+        objet: "Objet"
+      },
+      /* champs facultatifs : absents de la feuille, ils ne sont ni signalés manquants ni écrits (« Objet » : titre de l'événement) */
+      optional: ["objet"]
     },
     /* feuille existante, en lecture */
     immeubles: {

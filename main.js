@@ -1,13 +1,15 @@
 "use strict";
-const { app, BrowserWindow, ipcMain, safeStorage, Menu } = require("electron");
+const { app, BrowserWindow, ipcMain, safeStorage, Menu, shell } = require("electron");
 const path = require("path");
 const { Vault } = require("./src/vault");
 const { runUpdateCheck } = require("./src/updater");
+const { readGoogleClient } = require("./src/google");
+const { Services, IPC_METHODS } = require("./src/services");
 
 if (!app.requestSingleInstanceLock()) { app.quit(); }
 
 const RENDERER = path.join(__dirname, "renderer");
-let win = null, vault = null;
+let win = null, vault = null, services = null;
 
 /* Windows : chiffrement DPAPI via safeStorage. L'essai sans chiffrement n'existe que hors version installée (essais sous Linux). */
 const insecure = () => !app.isPackaged && process.env.AGOA_INSECURE_VAULT === "1";
@@ -31,8 +33,12 @@ function handle(name, fn) {
   });
 }
 
+function pushToWindow(channel, ...args) { if (win && !win.isDestroyed()) win.webContents.send(channel, ...args); }
+
+/* Canaux « rdv:<méthode> » : toute la logique est dans src/services.js. */
 function registerIpc() {
   handle("app:state", () => ({ version: app.getVersion(), name: "AGOA RDV" }));
+  for (const m of IPC_METHODS) handle("rdv:" + m, (...args) => services[m](...args));
 }
 
 function createWindow() {
@@ -66,9 +72,14 @@ async function checkUpdate() {
 app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
   vault = new Vault(path.join(app.getPath("userData"), "vault.json"), cipher);
+  const googleClient = readGoogleClient(
+    [path.join(process.resourcesPath || "", "google-client.json"), path.join(__dirname, "resources", "google-client.json")], process.env);
+  services = new Services({ vault, googleClient, dataDir: app.getPath("userData"), openExternal: (url) => shell.openExternal(url) });
   registerIpc();
   if (await checkUpdate() === "restart") return;
   createWindow();
+  /* réponses aux propositions : à l'ouverture puis toutes les 5 min (seulement une fois connecté à Google) */
+  services.startReplyTimer((ids) => pushToWindow("rdv:replies", ids)).catch((e) => console.error(e));
   app.on("activate", () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });
 });
 app.on("window-all-closed", () => app.quit());

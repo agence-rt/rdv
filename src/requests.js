@@ -32,8 +32,9 @@ class Requests {
     const fields = await this.ragic.schema(this.rdv.path);
     const byLabel = new Map(fields.map((f) => [f.fieldName, Number(f.fieldId)]));
     this.ids = {}; const manquants = [];
+    const optional = this.rdv.optional || [];
     for (const [key, label] of Object.entries(this.rdv.fields)) {
-      if (byLabel.has(label)) this.ids[key] = byLabel.get(label); else manquants.push(label);
+      if (byLabel.has(label)) this.ids[key] = byLabel.get(label); else if (!optional.includes(key)) manquants.push(label);
     }
     return manquants;
   }
@@ -55,6 +56,13 @@ class Requests {
     };
   }
 
+  /** Une demande par son identifiant Ragic ; null si absente. */
+  async get(id) {
+    if (!this.ids) await this.resolve();
+    const r = await this.ragic.get(this.rdv.path, id);
+    return r ? this.fromRecord(r) : null;
+  }
+
   async list() {
     if (!this.ids) await this.resolve();
     const recs = await this.ragic.list(this.rdv.path);
@@ -67,6 +75,7 @@ class Requests {
     return {
       id: String(r._ragicId), code: g("code"), adresse: g("adresse"), format: fromLabel(L.format, g("format")), urgence: fromLabel(L.urgence, g("urgence")),
       duree: Number(g("duree")) || this.config.rules.defaultDuration, dateDemande: new Date(g("dateDemande")),
+      dateLimite: g("dateLimite").trim() ? new Date(g("dateLimite")) : null, objet: g("objet"),
       origine: fromLabel(L.origine, g("origine")), lienMail: g("lienMail"), threadId: g("threadId"), contacts: g("contacts"),
       gestionnaire: g("gestionnaire"), emailGest: g("emailGest"), telGest: g("telGest"), codePorte: g("codePorte"),
       statut: fromLabel(L.statut, g("statut")), creneaux: parseJson(g("creneaux"), []).map(reviveSlot), retenu: retenu ? reviveSlot(retenu) : null,
@@ -80,6 +89,7 @@ class Requests {
     const slotJson = (x) => ({ ...x, start: iso(x.start), end: iso(x.end) });
     const v = {
       code: r.code, adresse: r.adresse, format: toLabel(L.format, r.format), urgence: toLabel(L.urgence, r.urgence), duree: r.duree, dateDemande: iso(r.dateDemande),
+      dateLimite: r.dateLimite ? iso(r.dateLimite) : "", objet: r.objet,
       origine: toLabel(L.origine, r.origine), lienMail: r.lienMail, threadId: r.threadId, contacts: r.contacts, gestionnaire: r.gestionnaire,
       emailGest: r.emailGest, telGest: r.telGest, codePorte: r.codePorte, statut: toLabel(L.statut, r.statut),
       creneaux: JSON.stringify((r.creneaux || []).map(slotJson)), retenu: r.retenu ? JSON.stringify(slotJson(r.retenu)) : "",

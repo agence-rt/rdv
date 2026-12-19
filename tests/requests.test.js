@@ -15,7 +15,7 @@ const I = config.ragic.immeubles.ids;
 const slot = (h) => ({ start: new Date(Date.UTC(2026, 11, 22, h)), end: new Date(Date.UTC(2026, 11, 22, h + 1)), dayKey: "2026-12-22", half: "am", insertAt: 0, detourMin: 12, nbDansDemiJournee: 1, horsDelai: false, source: "estime" });
 const base = () => ({
   code: "STOUEN7", adresse: "7 avenue de Saint-Ouen 75018 Paris", format: "site", urgence: "urgent", duree: 60,
-  dateDemande: new Date("2026-12-19T09:00:00.000Z"), origine: "mail", lienMail: "https://mail.google.com/x", threadId: "18c0ffee",
+  dateDemande: new Date("2026-12-19T09:00:00.000Z"), dateLimite: new Date("2026-12-26T09:00:00.000Z"), objet: "visite fissures", origine: "mail", lienMail: "https://mail.google.com/x", threadId: "18c0ffee",
   contacts: "Mme Hardy 0600000000", gestionnaire: "M. Durand", emailGest: "d@syndic.fr", telGest: "0100000000", codePorte: "A1234",
   statut: "a_planifier", creneaux: [], retenu: null, events: {}, draftId: "", nbMessagesAuBrouillon: 0, saisiPar: "dieu@remithollet.fr", notes: "Note libre\nligne 2"
 });
@@ -100,5 +100,18 @@ test("libellés lisibles : save écrit « En cours de validation », list relit 
     const [b2] = await reqs.list();
     assert.equal(b2.statut, "confirme"); assert.equal(b2.urgence, "critique"); assert.equal(b2.format, "site");
     assert.equal(saved.id, b2.id);
+  } finally { await fake.close(); }
+});
+
+test("Date limite vide → null ; « Objet » facultatif : absent de la feuille, ni signalé ni écrit", async () => {
+  const { fake, reqs } = await setup({ skipLabels: ["Objet"] });
+  try {
+    assert.deepEqual(await reqs.checkSchema(), []);
+    const saved = await reqs.save({ ...base(), dateLimite: null, objet: "visite" });
+    const back = await reqs.get(saved.id);
+    assert.equal(back.dateLimite, null);
+    assert.equal(back.objet, "");
+    assert.equal(back.code, "STOUEN7");
+    assert.equal(await reqs.get(424242), null);
   } finally { await fake.close(); }
 });
