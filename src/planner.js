@@ -1,0 +1,255 @@
+"use strict";
+/* Planificateur de créneaux de AGOA RDV : fonction pure, sans réseau ni fichier.
+   Les temps de trajet sont fournis par une TravelFn injectée (minutes de vélo, marge non comprise).
+
+   Principe : pour chaque demi-journée utilisable jusqu'à la date limite, on essaie d'insérer le lieu demandé x
+   entre deux points consécutifs de la tournée du jour [agence, arrêts du jour…, agence], au plus tôt.
+   MARGE_MIN (5 min) s'ajoute à chaque trajet non nul (même lieu : ni trajet ni marge).
+   Les arrêts « block » et les AG sans lieu occupent du temps mais ne sont pas des points de la tournée.
+   Les heures de début sont arrondies au quart d'heure supérieur (les décalages de Paris sont des heures pleines :
+   arrondir l'instant UTC revient à arrondir l'heure murale).
+
+   Contrat de `refine` (seconde passe, temps Google) :
+     refine(pairs: Array<[Place, Place]>) => Promise<{ travel: TravelFn, source: "google" | "estime" }>
+   Le planificateur lui passe toutes les paires (p, x), (x, n), (p, n) des 5 candidats retenus au plus ;
+   l'appelant calcule ces temps (travel.matrix) et renvoie une TravelFn qui les sert. Les candidats sont alors
+   réévalués (heures, retour, chevauchements), reclassés, et marqués avec `source`.
+   Si refine échoue, on garde les temps estimés (source « estime »), sans erreur. Sans refine : « estime ». */
+const { deadline, searchEnd, halfDays, isWorkday, parisDate, parisParts, addDays } = require("./rules");
+const config = require("./config");
+const { MARGE_MIN } = require("./travel");
+
+const MIN = 60000;
+const QUART = 15 * MIN;
+const SHORTLIST = 5;
+const EXTENSION_JOURS = 14;
+const RETOUR_APRES_FIN_MIN = 30;   // retour à l'agence au plus tard 30 min après la fin de la demi-journée
+
+const pad = (x) => String(x).padStart(2, "0");
+/** Jour « YYYY-MM-DD » à Paris. */
+const dayKey = (date) => { const p = parisParts(date); return `${p.y}-${pad(p.m)}-${pad(p.d)}`; };
+const ceilQuarter = (t) => Math.ceil(t / QUART) * QUART;
+const overlaps = (s, e, stop) => s < stop.end.getTime() && e > stop.start.getTime();
+/** Temps de trajet + marge (pas de marge sans déplacement). */
+const legMin = (min) => (min > 0 ? min + MARGE_MIN : 0);
+/** Arrêt qui est un point de la tournée (lieu connu). */
+const isTourPoint = (s) => (s.kind === "site" || s.kind === "visio" || s.kind === "ag") && !!s.place;
+
+/** Détour ajouté par x entre prev et next : trajet(prev, x) + trajet(x, next) − trajet(prev, next), en minutes entières. */
+async function detour(prev, next, x, travel) {
+  const [a, b, c] = await Promise.all([travel(prev, x), travel(x, next), travel(prev, next)]);
+  return Math.round(a + b - c);
+}
+
+/** TravelFn mémorisée le temps d'un calcul (une demande de trajet par paire de lieux). */
+function memo(travel) {
+  const cache = new Map();
+  const key = (p) => p.lat + "," + p.lon;
+  return (a, b) => {
+    const k = key(a) + ">" + key(b);
+    if (!cache.has(k)) cache.set(k, Promise.resolve(travel(a, b)));
+    return cache.get(k);
+  };
+}
+
+/** Jours couverts par les arrêts « allday » (dates calendaires, fin exclusive), quel que soit le jour de rangement. */
+function blockedDays(stopsByDay) {
+  const out = new Set();
+  for (const stops of stopsByDay.values()) {
+    for (const s of stops) {
+      if (s.kind !== "allday") continue;
+      const from = Date.UTC(...ymd(s.start)), to = Math.max(Date.UTC(...ymd(s.end)), from + 86400000);
+      for (let t = from; t < to; t += 86400000) out.add(new Date(t).toISOString().slice(0, 10));
+    }
+  }
+  return out;
+}
+const ymd = (d) => [d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()];
+
+/** Points de la tournée d'une demi-journée : agence (départ à h.start), arrêts-lieux du jour triés, agence (retour). */
+function tourFor(dayStops, h, agence) {
+  const pts = dayStops.filter(isTourPoint).sort((a, b) => a.start - b.start)
+    .map((s) => ({ place: s.place, start: s.start.getTime(), end: s.end.getTime() }));
+  const retour = h.end.getTime() + RETOUR_APRES_FIN_MIN * MIN;
+  return [{ place: agence, start: h.start.getTime(), end: h.start.getTime() }, ...pts, { place: agence, start: retour, end: retour }];
+}
+
+/** Évalue l'insertion de x entre tour[i] et tour[i+1]. Renvoie { start, end, detourMin } ou null si impossible. */
+async function evaluate(ctx, travel) {
+  const { h, tour, i, x, dureeMin, earliest, dayStops } = ctx;
+  const p = tour[i], n = tour[i + 1];
+  const [tpx, txn, tpn] = await Promise.all([travel(p.place, x), travel(x, n.place), travel(p.place, n.place)]);
+  let start = ceilQuarter(Math.max(p.end + legMin(tpx) * MIN, h.start.getTime(), earliest));
+  // un arrêt qui n'est pas un lieu (block, AG sans lieu) ne fait que repousser le début
+  for (let guard = 0; guard < 50; guard++) {
+    const end = start + dureeMin * MIN;
+    const gene = dayStops.find((s) => !isTourPoint(s) && s.kind !== "allday" && overlaps(start, end, s));
+    if (!gene) break;
+    start = ceilQuarter(gene.end.getTime());
+  }
+  const end = start + dureeMin * MIN;
+  if (end > h.end.getTime()) return null;
+  if (end + legMin(txn) * MIN > n.start) return null;
+  if (dayStops.some((s) => s.kind !== "allday" && overlaps(start, end, s))) return null;
+  return { start, end, detourMin: Math.round(tpx + txn - tpn) };
+}
+
+/** Évalue une AG : un seul candidat à l'ouverture de la soirée, si aucun arrêt ne commence ni ne déborde après. */
+async function evaluateAg(ctx, travel) {
+  const { h, x, dureeMin, earliest, dayStops } = ctx;
+  const start = h.start.getTime(), end = start + dureeMin * MIN;
+  if (start < earliest || end > h.end.getTime()) return null;
+  if (dayStops.some((s) => s.kind !== "allday" && (s.start.getTime() >= start || overlaps(start, end, s)))) return null;
+  const [aller, retour] = await Promise.all([travel(ctx.agence, x), travel(x, ctx.agence)]);
+  return { start, end, detourMin: Math.round(aller + retour) };
+}
+
+/** Paires de lieux nécessaires pour réévaluer un candidat. */
+function pairsOf(ctx) {
+  if (ctx.ag) return [[ctx.agence, ctx.x], [ctx.x, ctx.agence]];
+  const p = ctx.tour[ctx.i].place, n = ctx.tour[ctx.i + 1].place;
+  return [[p, ctx.x], [ctx.x, n], [p, n]];
+}
+
+/** Candidats d'une demi-journée (un par position d'insertion valide). */
+async function candidatesInHalf({ h, dayStops, x, agence, format, dureeMin, earliest, maxPerHalf, travel }) {
+  const hs = h.start.getTime(), he = h.end.getTime();
+  const rdvs = dayStops.filter((s) => (s.kind === "site" || s.kind === "visio") && overlaps(hs, he, s));
+  if (rdvs.length >= maxPerHalf) return [];
+  const base = { h, dayStops, x, agence, dureeMin, earliest, nb: rdvs.length + 1 };
+  if (format === "ag") {
+    const tour = tourFor(dayStops, h, agence);
+    const ctx = Object.assign({ ag: true, tour, i: tour.length - 2 }, base);
+    const r = await evaluateAg(ctx, travel);
+    return r ? [{ ctx, ...r }] : [];
+  }
+  const tour = tourFor(dayStops, h, agence);
+  const out = [];
+  for (let i = 0; i < tour.length - 1; i++) {
+    const ctx = Object.assign({ tour, i }, base);
+    const r = await evaluate(ctx, travel);
+    if (r) out.push({ ctx, ...r });
+  }
+  return out;
+}
+
+/** Tous les candidats jour par jour, de `earliest` à la fin du jour `last`.
+    `limit` : fin au plus tard (ou null) ; `after` : fin strictement après (recherche hors délai, ou null). */
+async function search({ request, x, agence, stopsByDay, blocked, travel, earliest, last, limit, after, maxPerHalf, dureeMin }) {
+  const out = [];
+  const p0 = parisParts(new Date(earliest)), lastKey = dayKey(last);
+  for (let k = 0; ; k++) {
+    const day = parisDate(p0.y, p0.m, p0.d + k, 12, 0);
+    const key = dayKey(day);
+    if (key > lastKey) break;
+    if (!isWorkday(day) || blocked.has(key)) continue;
+    const dayStops = stopsByDay.get(key) || [];
+    for (const h of halfDays(day, request.format, request.urgence)) {
+      const cands = await candidatesInHalf({ h, dayStops, x, agence, format: request.format, dureeMin, earliest, maxPerHalf, travel });
+      for (const c of cands) if ((limit == null || c.end <= limit) && (after == null || c.end > after)) out.push(c);
+    }
+  }
+  return out;
+}
+
+/** Classement : dernier recours à la fin, détour croissant, demi-journée déjà entamée, date la plus proche. */
+function rank(cands) {
+  return cands.slice().sort((a, b) =>
+    (!!a.ctx.h.dernierRecours - !!b.ctx.h.dernierRecours) || (a.detourMin - b.detourMin) ||
+    ((a.ctx.nb > 1 ? 0 : 1) - (b.ctx.nb > 1 ? 0 : 1)) || (a.start - b.start));
+}
+
+/** Au plus un candidat par demi-journée, dans l'ordre du classement. */
+function onePerHalf(sorted, max) {
+  const seen = new Set(), out = [];
+  for (const c of sorted) {
+    const k = dayKey(c.ctx.h.start) + "/" + c.ctx.h.half;
+    if (seen.has(k)) continue;
+    seen.add(k); out.push(c);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/** Seconde passe : temps Google sur la liste courte, nouvelles vérifications, nouveau classement. */
+async function refineShortlist(shortlist, refine) {
+  if (!refine || !shortlist.length) return { cands: shortlist, source: "estime" };
+  let res;
+  try { res = await refine(shortlist.flatMap((c) => pairsOf(c.ctx))); }
+  catch { return { cands: shortlist, source: "estime" }; }
+  if (!res || typeof res.travel !== "function") return { cands: shortlist, source: "estime" };
+  const t = memo(res.travel);
+  const out = [];
+  for (const c of shortlist) {
+    try {
+      const r = await (c.ctx.ag ? evaluateAg(c.ctx, t) : evaluate(c.ctx, t));
+      if (r) out.push({ ctx: c.ctx, ...r });
+    } catch { out.push(c); }   // un trajet introuvable : on garde l'estimation de ce candidat
+  }
+  return { cands: rank(out), source: res.source === "google" ? "google" : "estime" };
+}
+
+function toSlot(c, source, dl) {
+  const slot = {
+    start: new Date(c.start), end: new Date(c.end), dayKey: dayKey(c.ctx.h.start), half: c.ctx.h.half,
+    insertAt: c.ctx.i + 1, detourMin: c.detourMin, nbDansDemiJournee: c.ctx.nb,
+    horsDelai: !!(dl && c.end > dl.getTime()), source
+  };
+  if (c.ctx.h.dernierRecours) slot.dernierRecours = true;
+  return slot;
+}
+
+/** Délai en toutes lettres : « 48 h », « 1 semaine », « 2 semaines », « 10 jours ». */
+function delayWording(urgence, rules) {
+  const d = rules.delays && rules.delays[urgence];
+  if (!d) return null;
+  if (d.hours) return `${d.hours} h`;
+  if (d.days % 7 === 0) { const w = d.days / 7; return `${w} semaine${w > 1 ? "s" : ""}`; }
+  return `${d.days} jours`;
+}
+
+/**
+ * Propose des créneaux pour une demande de rdv, sans jamais déplacer un rdv existant.
+ * @param {object} o
+ * @param {Request} o.request  format, urgence, duree (min), dateDemande (défaut : now)
+ * @param {Place} o.place      lieu du rdv (ignoré en visio : la visio se fait depuis l'agence)
+ * @param {Map<string, Stop[]>} o.stopsByDay  arrêts rangés par jour « YYYY-MM-DD » (Paris)
+ * @param {TravelFn} o.travel  temps estimés (minutes, marge non comprise)
+ * @param {Date} o.now         instant présent ; au plus tôt now + 2 h, arrondi au quart d'heure
+ * @param {Place} o.agence     départ et retour de la tournée
+ * @param {object} [o.rules]   config.rules
+ * @param {number} [o.count=3] nombre de créneaux renvoyés
+ * @param {(pairs: Array<[Place, Place]>) => Promise<{travel: TravelFn, source: string}>} [o.refine]  temps Google
+ * @returns {Promise<{slots: Slot[], horsDelai: boolean, message: string|null}>}
+ *   horsDelai : vrai si les créneaux viennent de la recherche au-delà de la date limite (message alors renseigné).
+ */
+async function proposeSlots({ request, place, stopsByDay = new Map(), travel, now, agence, rules = config.rules, count = 3, refine }) {
+  const dateDemande = request.dateDemande || now;
+  const dl = deadline(request.urgence, dateDemande);
+  const end = searchEnd(request.urgence, dateDemande);
+  const x = request.format === "visio" ? agence : place;
+  const dureeMin = request.duree || (request.format === "ag" ? rules.agMinutes : rules.defaultDuration);
+  const common = {
+    request, x, agence, stopsByDay, blocked: blockedDays(stopsByDay), travel: memo(travel),
+    earliest: ceilQuarter(now.getTime() + 2 * 60 * MIN), maxPerHalf: rules.maxPerHalfDay || 3, dureeMin
+  };
+
+  const pick = async (cands) => {
+    const { cands: refined, source } = await refineShortlist(onePerHalf(rank(cands), SHORTLIST), refine);
+    return onePerHalf(refined, count).map((c) => toSlot(c, source, dl));
+  };
+
+  const inside = await search({ ...common, last: end, limit: dl ? dl.getTime() : null, after: null });
+  if (inside.length) {
+    const slots = await pick(inside);
+    if (slots.length) return { slots, horsDelai: false, message: null };
+  }
+  if (!dl) return { slots: [], horsDelai: false, message: `Aucun créneau compatible dans les ${rules.nonUrgentSearchDays} jours — à arbitrer avec Rémi` };
+
+  const message = `Aucun créneau compatible sous ${delayWording(request.urgence, rules)} — à arbitrer avec Rémi`;
+  const beyond = await search({ ...common, last: addDays(end, EXTENSION_JOURS), limit: null, after: dl.getTime() });
+  const slots = beyond.length ? await pick(beyond) : [];
+  return { slots, horsDelai: slots.length > 0, message };
+}
+
+module.exports = { proposeSlots, detour, dayKey };
