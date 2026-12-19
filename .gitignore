@@ -2,3 +2,4 @@
 node_modules/
 dist/
 resources/google-client.json
+renderer/vendor/

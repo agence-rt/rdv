@@ -523,3 +523,39 @@ test("dayView(requestId) : les événements « à confirmer » de la demande son
     assert.deepEqual(sans.polylineRouge[1], [p.slots[0].place.lat, p.slots[0].place.lon]);
   } finally { await t.done(); }
 });
+
+test("previewMail : texte et destinataire identiques au brouillon, sans aucune écriture ; parseThreadLink", async () => {
+  const t = await setup({ mapsKey: null });
+  try {
+    const r = await t.svc.createRequest(input());
+    const p = await t.svc.propose(r.id);
+    const keys = [key(p.slots[0]), key(p.slots[1])];
+    const writes = () => t.auth.calls.filter((c) => c.method !== "GET").length;
+    const before = writes();
+    const pv = await t.svc.previewMail(r.id, keys);
+    assert.equal(writes(), before, "aucune écriture (ni agenda ni brouillon)");
+    assert.deepEqual(pv.to, ["durand@syndic.fr"]);
+    assert.equal(pv.dansLeFil, true);
+    assert.match(pv.subject, /^Re: /);
+    assert.match(pv.body, /^Bonjour,/);
+    await assert.rejects(() => t.svc.previewMail(r.id, []), /au moins un créneau/);
+    await assert.rejects(() => t.svc.previewMail(r.id, ["2020-01-01T00:00:00.000Z"]), /Créneau inconnu/);
+    await t.svc.prepareMail(r.id, keys);
+    const mime = Buffer.from(calls(t.auth, "POST", GM + "/drafts")[0].body.message.raw, "base64url").toString("utf8");
+    assert.match(mime, /^Subject: Re: Demande de visite STOUEN7/m);
+    assert.equal(t.svc.parseThreadLink("https://mail.google.com/mail/u/0/#inbox/FMfcgzQXabc"), null);
+    assert.equal(t.svc.parseThreadLink(THREAD.toUpperCase()), THREAD);
+  } finally { await t.done(); }
+});
+
+test("réglages : saveSettings({ reset: true }) rétablit les valeurs par défaut (règles et modèle de mail)", async () => {
+  const t = await setup({ mapsKey: null });
+  try {
+    await t.svc.saveSettings({ rules: { bike: { kmh: 20 } }, mailTemplate: "X {{creneaux}}" });
+    assert.equal(t.svc.getSettings().rules.bike.kmh, 20);
+    const s = await t.svc.saveSettings({ reset: true });
+    assert.equal(s.rules.bike.kmh, config.rules.bike.kmh);
+    assert.equal(s.rules.bike.coefficient, config.rules.bike.coefficient);
+    assert.match(s.mailTemplate, /^Bonjour,/);
+  } finally { await t.done(); }
+});

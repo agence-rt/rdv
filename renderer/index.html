@@ -1,8 +1,69 @@
 <!doctype html>
-<html lang="fr"><head><meta charset="utf-8"><title>AGOA RDV</title>
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'">
-<style>body{font-family:"Segoe UI",system-ui,sans-serif;background:#FAF9F6;color:#232323;margin:0;display:grid;place-items:center;height:100vh}
-main{border-top:4px solid #A31621;background:#fff;padding:28px 36px;border-radius:6px;box-shadow:0 2px 12px rgba(0,0,0,.08)}h1{margin:0 0 8px}p{margin:0;color:#5b5b5b}</style></head>
-<body><main><h1>AGOA RDV</h1><p id="v">Chargement…</p></main>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://tile.openstreetmap.org; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>AGOA RDV</title>
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <header class="top">
+    <div class="brand">AGOA <b>RDV</b><small>Rémi Thollet Architecte</small></div>
+    <nav id="nav">
+      <button type="button" data-view="planning">Planning</button>
+      <button type="button" data-view="demandes">Demandes <span id="nav-replies" class="badge badge-count" hidden></span></button>
+      <button type="button" data-view="form">Nouvelle demande</button>
+      <button type="button" data-view="reglages">Réglages</button>
+    </nav>
+    <div class="grow"></div>
+    <div id="status" class="status"></div>
+  </header>
+  <div id="banners"></div>
+  <main>
+    <section id="view-planning" class="view" hidden>
+      <div class="split">
+        <div class="pane">
+          <div class="toolbar">
+            <button type="button" id="cal-prev" aria-label="Précédent">‹</button>
+            <button type="button" id="cal-today">Aujourd’hui</button>
+            <button type="button" id="cal-next" aria-label="Suivant">›</button>
+            <strong id="cal-label"></strong>
+            <span class="grow"></span>
+            <div class="seg"><button type="button" id="mode-week">Semaine</button><button type="button" id="mode-day">Jour</button></div>
+          </div>
+          <div id="cal" class="cal"></div>
+        </div>
+        <div class="pane map-pane">
+          <div class="toolbar"><strong id="map-title">Tournée</strong><span class="grow"></span><a id="btn-gmaps-planning" class="linkbtn" href="#" target="_blank" rel="noopener">Ouvrir dans Google Maps</a></div>
+          <div id="map-planning" class="map"></div>
+          <p class="legend"><span class="sw sw-green"></span> trajet existant</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-demandes" class="view" hidden>
+      <div class="toolbar">
+        <label>Statut <select id="flt-statut"></select></label>
+        <span class="grow"></span>
+        <button type="button" id="btn-check-replies">Vérifier les réponses</button>
+        <button type="button" data-view="form" class="primary">Nouvelle demande</button>
+      </div>
+      <div id="req-list" class="req-list"></div>
+    </section>
+
+    <section id="view-form" class="view" hidden></section>
+    <section id="view-proposition" class="view" hidden></section>
+    <section id="view-mail" class="view" hidden></section>
+    <section id="view-reglages" class="view" hidden></section>
+  </main>
+  <div id="toast" role="alert" aria-live="assertive" hidden></div>
+  <div id="modal" hidden></div>
+</div>
+<script src="vendor/leaflet.js"></script>
+<script src="map.js"></script>
 <script src="app.js"></script>
-</body></html>
+</body>
+</html>

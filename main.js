@@ -48,7 +48,11 @@ function createWindow() {
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false, sandbox: true }
   });
   win.setMenuBarVisibility(false);
-  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  /* liens externes (Google Maps, brouillon Gmail) : ouverts dans le navigateur par défaut, jamais dans l'application */
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https:\/\/(www\.google\.com\/maps\/|mail\.google\.com\/)/.test(url)) shell.openExternal(url);
+    return { action: "deny" };
+  });
   win.webContents.on("will-navigate", (e, url) => { if (!url.startsWith("file://")) e.preventDefault(); });
   win.on("closed", () => { win = null; });
   win.loadFile(path.join(RENDERER, "index.html"));

@@ -9,7 +9,7 @@ async function call(channel, ...args) {
 
 /* même liste que IPC_METHODS de src/services.js (le preload sandboxé ne peut pas charger ce module) */
 const METHODS = ["state", "lookup", "list", "createRequest", "propose", "dayView", "prepareMail", "checkReplies", "confirm", "cancel",
-  "setMapsKey", "getSettings", "saveSettings", "signIn", "signOut", "recentThreads"];
+  "setMapsKey", "getSettings", "saveSettings", "signIn", "signOut", "recentThreads", "previewMail", "parseThreadLink"];
 
 const api = { appState: () => call("app:state") };
 for (const m of METHODS) api[m] = (...args) => call("rdv:" + m, ...args);

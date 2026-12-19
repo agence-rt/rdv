@@ -8,14 +8,16 @@
   "private": true,
   "main": "main.js",
   "scripts": {
-    "start": "electron .",
+    "start": "node scripts/copy-vendor.js && electron .",
     "test": "node --test \"tests/*.test.js\"",
     "icons": "node scripts/make-icons.js",
-    "dist": "electron-builder --win --publish never"
+    "dist": "node scripts/copy-vendor.js && electron-builder --win --publish never",
+    "postinstall": "node scripts/copy-vendor.js"
   },
   "devDependencies": {
     "electron": "33.2.0",
     "electron-builder": "25.1.8",
+    "jsdom": "25.0.1",
     "png-to-ico": "2.1.8",
     "sharp": "0.33.5"
   },
@@ -34,5 +36,10 @@
     },
     "publish": [{ "provider": "github", "owner": "agence-rt", "repo": "agoa-rdv" }]
   },
-  "dependencies": { "electron-updater": "^6.3.9" }
+  "dependencies": {
+    "@fontsource/barlow-condensed": "^5.3.1",
+    "@fontsource/ibm-plex-sans": "^5.3.1",
+    "electron-updater": "^6.3.9",
+    "leaflet": "1.9.4"
+  }
 }

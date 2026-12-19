@@ -139,6 +139,11 @@ class Services {
   saveSettings(obj) {
     if (!isPlain(obj)) throw fail("Réglages invalides.");
     if (!this.dataDir) throw fail("Dossier de données indisponible.");
+    if (obj.reset === true) {   // « Valeurs par défaut » : règles et modèle de mail reviennent à leurs valeurs d'origine
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      fs.writeFileSync(this._file("settings.json"), JSON.stringify({ rules: {}, mailTemplate: "" }, null, 2));
+      return this.getSettings();
+    }
     const saved = this._readSettings();
     const rules = isPlain(saved.rules) ? saved.rules : {};
     if (obj.rules !== undefined) {
@@ -364,21 +369,7 @@ class Services {
       return x;
     }).sort((a, b) => a.start - b.start);
 
-    const { subject, body } = proposalText(r, slots, this.getSettings().mailTemplate);
-    let args, thread = null;
-    if (r.threadId) {
-      thread = await this.gmail.getThread(r.threadId);
-      const sent = thread.messages.filter((x) => !isDraftMsg(x));
-      const ext = sent.filter((x) => !fromDomain(x));
-      const last = ext[ext.length - 1];
-      const to = last ? [last.from.email] : (r.emailGest ? [r.emailGest] : []);
-      if (!to.length) throw fail("E-mail du gestionnaire manquant");
-      const ref = last || sent[sent.length - 1];
-      args = { to, subject: replySubject(thread.objet || subject), body, threadId: r.threadId, inReplyTo: ref && ref.messageId || undefined };
-    } else {
-      if (!r.emailGest) throw fail("E-mail du gestionnaire manquant");
-      args = { to: [r.emailGest], subject, body };
-    }
+    const { args, thread } = await this._mailArgs(r, slots);
 
     // (a) brouillon d'abord
     const draft = await this.gmail.createDraft(args);
@@ -415,6 +406,41 @@ class Services {
     }
     return { draftLink: draftLink(draft.messageId) };
   }
+  /** Texte et destinataire du brouillon pour des créneaux donnés (lecture seule : lit le fil Gmail s'il existe). */
+  async _mailArgs(r, slots) {
+    const { subject, body } = proposalText(r, slots, this.getSettings().mailTemplate);
+    let args, thread = null;
+    if (r.threadId) {
+      thread = await this.gmail.getThread(r.threadId);
+      const sent = thread.messages.filter((x) => !isDraftMsg(x));
+      const ext = sent.filter((x) => !fromDomain(x));
+      const last = ext[ext.length - 1];
+      const to = last ? [last.from.email] : (r.emailGest ? [r.emailGest] : []);
+      if (!to.length) throw fail("E-mail du gestionnaire manquant");
+      const ref = last || sent[sent.length - 1];
+      args = { to, subject: replySubject(thread.objet || subject), body, threadId: r.threadId, inReplyTo: ref && ref.messageId || undefined };
+    } else {
+      if (!r.emailGest) throw fail("E-mail du gestionnaire manquant");
+      args = { to: [r.emailGest], subject, body };
+    }
+    return { args, thread };
+  }
+  /** Aperçu du mail avant création (aucune écriture) : { subject, body, to, dansLeFil }. */
+  async previewMail(id, slotKeys) {
+    const r = await this._get(id);
+    const keys = [...new Set(Array.isArray(slotKeys) ? slotKeys.map(s) : [])];
+    if (!keys.length) throw fail("Choisissez au moins un créneau.");
+    const slots = keys.map((k) => {
+      const x = (r.creneaux || []).find((c) => slotKey(c) === k);
+      if (!x) throw fail("Créneau inconnu pour cette demande : " + k);
+      return x;
+    }).sort((a, b) => a.start - b.start);
+    const { args } = await this._mailArgs(r, slots);
+    return { subject: args.subject, body: args.body, to: args.to, dansLeFil: !!args.threadId };
+  }
+  /** Identifiant de fil Gmail d'un lien collé (null si le lien n'en contient pas) : une seule implémentation, côté principal. */
+  parseThreadLink(link) { return threadIdFromLink(link); }
+
   /** Retire le brouillon créé par un prepareMail qui a échoué (rien n'est envoyé) ; renvoie son id s'il n'a pas pu l'être. */
   async _dropDraft(draft) {
     if (!draft || !draft.draftId) return "";
@@ -483,6 +509,6 @@ class Services {
 
 /** Méthodes exposées par IPC (canal « rdv:<méthode> »). */
 const IPC_METHODS = ["state", "lookup", "list", "createRequest", "propose", "dayView", "prepareMail", "checkReplies", "confirm", "cancel",
-  "setMapsKey", "getSettings", "saveSettings", "signIn", "signOut", "recentThreads"];
+  "setMapsKey", "getSettings", "saveSettings", "signIn", "signOut", "recentThreads", "previewMail", "parseThreadLink"];
 
 module.exports = { Services, IPC_METHODS, mergeRules, makeEstimate, slotKey };
